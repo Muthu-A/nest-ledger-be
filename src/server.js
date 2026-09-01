@@ -22,6 +22,8 @@ const financialInsightsRoutes = require("./aiInsights/routes/financialInsights.r
 const bugReportRoutes = require("./routes/bugReport.routes");
 const loanRoutes = require("./routes/loan.routes");
 const userRoutes = require("./routes/user.routes");
+const goldRoutes = require("./routes/gold.routes");
+const wealthRoutes = require("./routes/wealth.routes");
 const { getDashboardSummary, getRecentTransactions } = require("./controllers/dashboard.controller");
 const auth = require("./middlewares/auth.middleware");
 
@@ -77,6 +79,8 @@ app.use("/api/notifications", notificationRoutes);
 app.use("/api/bills", billRoutes);
 app.use("/api/reminders", reminderRoutes);
 app.use("/api/investments", investmentRoutes);
+app.use("/api/gold", goldRoutes);
+app.use("/api/wealth", wealthRoutes);
 app.use("/api/bug-reports", bugReportRoutes);
 app.use("/api/loans", loanRoutes);
 app.use("/api/users", userRoutes);

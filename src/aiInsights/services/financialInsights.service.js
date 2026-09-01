@@ -1,9 +1,13 @@
+const mongoose = require("mongoose");
 const Income = require("../../models/Income");
 const Expense = require("../../models/Expense");
 const Budget = require("../../models/Budget");
 const Goal = require("../../models/Goal");
 const Investment = require("../../models/Investment");
 const Bill = require("../../models/Bill");
+const Family = require("../../models/Family");
+const Loan = require("../../models/Loan");
+const wealthService = require("../../services/wealth.service");
 const { OllamaProvider } = require("./ollamaProvider");
 const FinancialInsightsPromptBuilder = require("./financialInsightsPromptBuilder");
 const FinancialCalculationService = require("./financialCalculation.service");
@@ -19,25 +23,51 @@ class FinancialInsightsService {
     this.calculationService = new FinancialCalculationService();
   }
 
-  async getFinancialInsights(familyId) {
-    const now = new Date();
+  async getFinancialInsights(familyId, userId = null, month = null) {
+    const safeFamilyId = familyId && mongoose.Types.ObjectId.isValid(String(familyId)) ? String(familyId) : null;
+    const now = month ? new Date(month) : new Date();
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1);
     const yearStart = new Date(now.getFullYear(), 0, 1);
     const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
     const prevMonthEnd = new Date(now.getFullYear(), now.getMonth(), 1);
 
-    const [currentMonthIncome, previousMonthIncome, yearlyIncomeData, expenseData, previousMonthExpenseData, budgetData, goalData, investmentData, billData] = await Promise.all([
-      Income.find({ familyId, date: { $gte: monthStart, $lt: monthEnd } }).lean(),
-      Income.find({ familyId, date: { $gte: prevMonthStart, $lt: prevMonthEnd } }).lean(),
-      Income.find({ familyId, date: { $gte: yearStart, $lt: monthEnd } }).lean(),
-      Expense.find({ familyId, date: { $gte: monthStart, $lt: monthEnd } }).lean(),
-      Expense.find({ familyId, date: { $gte: prevMonthStart, $lt: prevMonthEnd } }).lean(),
-      Budget.find({ familyId }).lean(),
-      Goal.find({ familyId, status: { $ne: "ARCHIVED" } }).lean(),
-      Investment.find({ familyId, isDeleted: false }).lean(),
-      Bill.find({ familyId }).lean()
-    ]);
+    let currentMonthIncome = [];
+    let previousMonthIncome = [];
+    let yearlyIncomeData = [];
+    let expenseData = [];
+    let previousMonthExpenseData = [];
+    let budgetData = [];
+    let goalData = [];
+    let investmentData = [];
+    let billData = [];
+    let family = null;
+    let wealthData = null;
+    let liabilitiesData = [];
+
+    if (safeFamilyId) {
+      const familyPromise = Family.findById(safeFamilyId).lean();
+      const wealthPromise = wealthService.getWealthSummary(safeFamilyId, now);
+      const liabilitiesPromise = Loan.find({ familyId: safeFamilyId }).lean();
+      const baseQuery = { familyId: safeFamilyId };
+
+      [currentMonthIncome, previousMonthIncome, yearlyIncomeData, expenseData, previousMonthExpenseData, budgetData, goalData, investmentData, billData, family, wealthData, liabilitiesData] = await Promise.all([
+        Income.find({ ...baseQuery, date: { $gte: monthStart, $lt: monthEnd } }).lean(),
+        Income.find({ ...baseQuery, date: { $gte: prevMonthStart, $lt: prevMonthEnd } }).lean(),
+        Income.find({ ...baseQuery, date: { $gte: yearStart, $lt: monthEnd } }).lean(),
+        Expense.find({ ...baseQuery, date: { $gte: monthStart, $lt: monthEnd } }).lean(),
+        Expense.find({ ...baseQuery, date: { $gte: prevMonthStart, $lt: prevMonthEnd } }).lean(),
+        Budget.find(baseQuery).lean(),
+        Goal.find({ ...baseQuery, status: { $ne: "ARCHIVED" } }).lean(),
+        Investment.find({ ...baseQuery, isDeleted: false }).lean(),
+        Bill.find(baseQuery).lean(),
+        familyPromise,
+        wealthPromise,
+        liabilitiesPromise
+      ]);
+    } else if (familyId) {
+      console.warn("AI financial insights skipped because familyId is missing or invalid.");
+    }
 
     const aiContext = this.calculationService.buildAIContext({
       currentMonthIncome,
@@ -48,21 +78,46 @@ class FinancialInsightsService {
       budgetData,
       goalData,
       investmentData,
-      billData
+      billData,
+      family,
+      familyId: safeFamilyId,
+      userId,
+      month: monthStart,
+      wealthData,
+      liabilitiesData
     });
+
+    if (isDebug) {
+      console.log("=== AI CONTEXT START ===");
+      console.log(JSON.stringify(aiContext, null, 2));
+      console.log("=== AI CONTEXT END ===");
+    }
 
     const prompt = this.promptBuilder.build(aiContext);
     if (isDebug) {
-      const contextString = JSON.stringify(aiContext, null, 2);
       console.log("=== AI FINANCIAL INSIGHTS DEBUG ===");
       console.log("================ PROMPT START ================");
       console.log(prompt);
       console.log("================ PROMPT END ==================");
       console.log("Final Prompt Length:", prompt.length);
       console.log("Prompt Tokens (approximate):", approximateTokenCount(prompt));
-      console.log("Payload JSON Size (bytes):", Buffer.byteLength(contextString, "utf8"));
-      console.log("Complete aiContext sent to AI provider:");
-      console.log(contextString);
+      console.log("Safe aiContext summary:", {
+        incomeLoaded: !!aiContext.income,
+        expensesLoaded: !!aiContext.expenses,
+        billsLoaded: !!aiContext.bills,
+        budgetLoaded: !!aiContext.budget,
+        goalsLoaded: !!aiContext.goals,
+        investmentsLoaded: !!aiContext.investments,
+        wealthLoaded: !!aiContext.wealth,
+        goldLoaded: !!aiContext.investments?.gold,
+        fdLoaded: !!aiContext.investments?.fd,
+        rdLoaded: !!aiContext.investments?.rd,
+        postOfficeLoaded: !!aiContext.investments?.postOffice,
+        ppfLoaded: !!aiContext.investments?.ppf,
+        savingsLoaded: !!aiContext.financialOverview,
+        portfolioLoaded: !!aiContext.portfolioAllocation,
+        wealthHistoryLoaded: !!aiContext.trends?.monthly
+      });
     }
 
     let parsed = null;

@@ -6,8 +6,8 @@ async function getFinancialInsights(req, res) {
       return res.status(401).json({ success: false, message: "Unauthorized" });
     }
 
-    // Pass req.user.familyId (may be null for personal context)
-    const result = await financialInsightsService.getFinancialInsights(req.user.familyId);
+    // Pass family and user context so the aiContext is built from the latest backend data.
+    const result = await financialInsightsService.getFinancialInsights(req.user.familyId, req.user._id || req.user.id, new Date());
     return res.json({ success: true, data: result });
   } catch (error) {
     console.error("getFinancialInsights error:", error);

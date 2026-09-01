@@ -242,30 +242,96 @@ const deleteBill = async (req, res) => {
 };
 
 const markPaidBill = async (req, res) => {
+  // Marks a bill as paid, records a Payment, and creates an Expense (source=BILL) atomically.
   try {
     if (!requireFamilyContext(req, res)) return;
     if (!requireWriteAccess(req, res)) return;
     const { id } = req.params;
-    const { paidDate, paymentMethod, notes } = req.body;
+    const { paidDate, paymentMethod, notes, amount } = req.body;
+
     const bill = await Bill.findOne({ _id: id, familyId: req.user.familyId });
     if (!bill) return res.status(404).json({ success: false, message: "Bill not found" });
+
     const paidAt = paidDate ? new Date(paidDate) : new Date();
-    const payment = await Payment.create({
-      billId: bill._id,
-      familyId: req.user.familyId,
-      amount: bill.amount,
-      paidDate: paidAt,
-      paymentMethod: paymentMethod ? paymentMethod.trim() : undefined,
-      notes: notes ? notes.trim() : undefined,
-      createdBy: req.user._id
-    });
-    bill.status = "paid";
-    await bill.save();
+
+    // Allow overriding payment amount in request; otherwise use bill.amount
+    const paymentAmount = amount != null ? Number(amount) : Number(bill.amount);
+    if (isNaN(paymentAmount) || paymentAmount <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid payment amount" });
+    }
+
+    // Start MongoDB session for atomicity
+    const session = await mongoose.startSession();
+    let payment;
+    let expense;
+    try {
+      session.startTransaction();
+
+      // create payment
+      const paymentDoc = {
+        billId: bill._id,
+        familyId: req.user.familyId,
+        amount: paymentAmount,
+        paidDate: paidAt,
+        paymentMethod: paymentMethod ? paymentMethod.trim() : undefined,
+        notes: notes ? notes.trim() : undefined,
+        createdBy: req.user._id
+      };
+
+      const createdPayments = await Payment.create([paymentDoc], { session });
+      payment = createdPayments[0];
+
+      // update bill status
+      bill.status = "paid";
+      await bill.save({ session });
+
+      // prepare expense payload using existing Expense schema fields
+      const Expense = require("../models/Expense");
+      const categoryLower = bill.category ? bill.category.toLowerCase() : undefined;
+      const expensePayload = {
+        category: categoryLower,
+        subCategory: undefined,
+        amount: payment.amount,
+        date: payment.paidDate,
+        notes: bill.title || notes || undefined,
+        familyId: req.user.familyId,
+        createdBy: req.user._id,
+        source: "BILL",
+        billId: bill._id,
+        billPaymentId: payment._id
+      };
+
+      // Upsert expense idempotently: create only if not exists for this payment
+      expense = await Expense.findOneAndUpdate(
+        { source: "BILL", billPaymentId: payment._id },
+        { $setOnInsert: expensePayload },
+        { new: true, upsert: true, session }
+      );
+
+      await session.commitTransaction();
+    } catch (err) {
+      await session.abortTransaction();
+      throw err;
+    } finally {
+      session.endSession();
+    }
+
     const actor = { id: req.user._id, name: req.user.name };
-    if (req.user.familyId) socketService.emitToFamily(req.user.familyId, "billPaid", { data: { bill, payment }, actor });
-    res.json({ success: true, message: "Bill marked paid", data: { bill, payment } });
+    if (req.user.familyId) socketService.emitToFamily(req.user.familyId, "billPaid", { data: { bill, payment, expense }, actor });
+
+    res.json({ success: true, message: "Bill marked paid", data: { bill, payment, expense } });
   } catch (error) {
     console.error(error);
+    // Handle duplicate key error defensively (race conditions)
+    if (error && error.code === 11000) {
+      try {
+        const Expense = require("../models/Expense");
+        const existingExpense = await Expense.findOne({ billPaymentId: error?.keyValue?.billPaymentId || null });
+        return res.json({ success: true, message: "Bill marked paid (existing expense)", data: { expense: existingExpense } });
+      } catch (e) {
+        console.error("Error fetching existing expense after duplicate key:", e);
+      }
+    }
     res.status(500).json({ success: false, message: "Failed to mark bill paid" });
   }
 };

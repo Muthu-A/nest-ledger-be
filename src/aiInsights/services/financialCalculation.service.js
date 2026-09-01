@@ -3,23 +3,37 @@ class FinancialCalculationService {
     this.now = now;
   }
 
-  buildAIContext({ currentMonthIncome, previousMonthIncome, yearlyIncomeData, expenseData, previousMonthExpenseData, budgetData, goalData, investmentData, billData }) {
+  buildAIContext({
+    currentMonthIncome = [],
+    previousMonthIncome = [],
+    yearlyIncomeData = [],
+    expenseData = [],
+    previousMonthExpenseData = [],
+    budgetData = [],
+    goalData = [],
+    investmentData = [],
+    billData = [],
+    family = null,
+    familyId = null,
+    userId = null,
+    month = null,
+    wealthData = null,
+    liabilitiesData = [],
+    previousMonth = null
+  } = {}) {
     const monthlyIncome = this.sumAmounts(currentMonthIncome);
     const previousMonthlyIncome = this.sumAmounts(previousMonthIncome);
     const yearlyIncome = this.sumAmounts(yearlyIncomeData);
     const totalExpenses = this.sumAmounts(expenseData);
-    // Savings is income minus expenses for the current month.
+    const previousMonthExpenseTotal = this.sumAmounts(previousMonthExpenseData);
     const totalSavings = monthlyIncome - totalExpenses;
-    // Savings rate as a percentage of income.
     const savingsRate = monthlyIncome > 0 ? (totalSavings / monthlyIncome) * 100 : 0;
-    // Expense ratio as a percentage of income.
     const expenseRatio = monthlyIncome > 0 ? (totalExpenses / monthlyIncome) * 100 : 0;
 
     const categoryWiseExpenses = this.groupByCategory(expenseData);
     const topCategories = this.getTopCategories(categoryWiseExpenses);
     const recurringExpenses = this.findRecurringExpenses(expenseData);
     const unnecessaryExpenses = this.findUnnecessaryExpenses(expenseData);
-
     const budgetAnalysis = this.calculateBudgetAnalysis(expenseData, budgetData, categoryWiseExpenses);
     const billAnalysis = this.calculateBillAnalysis(billData);
     const emergencyFundGoal = this.findEmergencyFundGoal(goalData);
@@ -31,9 +45,115 @@ class FinancialCalculationService {
     const achievements = this.calculateAchievements(monthlyIncome, totalExpenses, emergencyFund, budgetAnalysis, goalAnalysis, investmentAnalysis);
     const financialHealth = this.calculateFinancialHealth(monthlyIncome, totalExpenses, budgetAnalysis, goalAnalysis, emergencyFund, investmentAnalysis, billAnalysis);
 
-    return {
+    const incomeBreakdown = this.buildCategoryBreakdown(currentMonthIncome, "source");
+    const expenseBreakdown = this.buildCategoryBreakdown(expenseData, "category");
+    const billBreakdown = { upcoming: [...billData].filter((bill) => String(bill.status || "").toLowerCase() === "upcoming"), overdue: [...billData].filter((bill) => String(bill.status || "").toLowerCase() === "overdue"), paid: [...billData].filter((bill) => String(bill.status || "").toLowerCase() === "paid"), recurring: [...billData].filter((bill) => Boolean(bill.isRecurring || bill.frequency)) };
+    const currentMonthBillObligations = billData
+      .filter((bill) => {
+        if (!bill.dueDate) return false;
+        const dueDate = new Date(bill.dueDate);
+        return dueDate >= new Date(this.now.getFullYear(), this.now.getMonth(), 1) && dueDate < new Date(this.now.getFullYear(), this.now.getMonth() + 1, 1);
+      })
+      .reduce((sum, bill) => sum + Number(bill.amount || 0), 0);
+
+    const normalizedGoalData = Array.isArray(goalData) ? goalData : [];
+    const completedGoals = normalizedGoalData.filter((goal) => String(goal.status || "ACTIVE").toUpperCase() === "COMPLETED");
+    const activeGoals = normalizedGoalData.filter((goal) => String(goal.status || "ACTIVE").toUpperCase() !== "COMPLETED" && String(goal.status || "ACTIVE").toUpperCase() !== "ARCHIVED");
+    const atRiskGoals = goalAnalysis.goals.filter((goal) => ["At Risk", "Delayed"].includes(goal.goalStatus || goal.status));
+    const emergencyGoal = emergencyFundGoal ? {
+      id: emergencyFundGoal._id || emergencyFundGoal.id || null,
+      name: emergencyFundGoal.goalName || "Emergency Fund",
+      targetAmount: Number(emergencyFundGoal.targetAmount || 0),
+      currentAmount: Number(emergencyFundGoal.currentAmount || 0),
+      progress: emergencyFund.emergencyFundProgress,
+      status: emergencyFund.emergencyFundStatus,
+      targetDate: emergencyFundGoal.targetDate || null,
+      requiredContribution: emergencyFund.emergencyFundRemaining,
+      monthlyContribution: goalAnalysis.goals.find((goal) => goal.goalName === (emergencyFundGoal.goalName || "Emergency Fund"))?.requiredMonthlyContribution || null
+    } : null;
+
+    const liabilitiesSummary = this.buildLiabilitiesSummary(liabilitiesData || []);
+    const investmentHoldings = this.buildInvestmentHoldings(investmentData || []);
+    const wealthSummary = wealthData || {
+      asOf: this.now.toISOString(),
+      summary: {
+        netWorth: 0,
+        totalAssets: 0,
+        totalInvestments: 0,
+        liquidBalance: 0,
+        otherAssets: 0,
+        totalLiabilities: liabilitiesSummary.totalLiabilities,
+        loansOutstanding: liabilitiesSummary.totalLiabilities,
+        changeAmount: 0,
+        changePercentage: 0
+      },
+      composition: [],
+      netWorthGrowth: { historyAvailable: false, period: "12M", data: [] },
+      memberContribution: [],
+      holdingsByCategory: [],
+      ownershipAvailable: false
+    };
+
+    const billExpenses = Array.isArray(expenseData) ? expenseData.filter((item) => item.source === "BILL" || item.billId || item.billPaymentId) : [];
+    const nonBillExpenses = Array.isArray(expenseData) ? expenseData.filter((item) => !(item.source === "BILL" || item.billId || item.billPaymentId)) : [];
+    const billExpensesTotal = this.sumAmounts(billExpenses);
+    const nonBillExpensesTotal = this.sumAmounts(nonBillExpenses);
+    const investmentTotalInvested = Array.isArray(investmentData)
+      ? investmentData.reduce((sum, item) => sum + Number(item.amountInvested || item.investedAmount || item.principal || item.fd?.principalAmount || item.rd?.monthlyInstallment || 0), 0)
+      : 0;
+    const investmentCurrentValue = Array.isArray(investmentData)
+      ? investmentData.reduce((sum, item) => sum + Number(item.currentValue || item.fd?.currentValue || item.rd?.currentValue || 0), 0)
+      : 0;
+    const investmentGainLoss = investmentCurrentValue - investmentTotalInvested;
+    const investmentGainLossPercentage = investmentTotalInvested > 0 ? Number(((investmentGainLoss / investmentTotalInvested) * 100).toFixed(1)) : 0;
+    const portfolioAllocation = wealthSummary?.composition || this.buildInvestmentAllocation(investmentData);
+    const familyMembers = Array.isArray(family?.members) ? family.members : [];
+
+    const aiContext = {
+      currency: "INR",
+      asOf: this.now.toISOString(),
+      family: family ? { id: family._id || family.id || familyId || null, name: family.name || null, memberCount: familyMembers.length, members: familyMembers } : { id: familyId || null, name: null, memberCount: 0, members: [] },
+      month: month ? new Date(month).toISOString() : this.now.toISOString(),
+      financialOverview: {
+        currency: "INR",
+        asOf: this.now.toISOString(),
+        currentMonth: month ? new Date(month).toISOString() : this.now.toISOString(),
+        income: monthlyIncome,
+        expenses: totalExpenses,
+        billPayments: billExpensesTotal,
+        nonBillExpenses: nonBillExpensesTotal,
+        savings: Math.max(0, totalSavings),
+        savingsRate
+      },
       financialHealth,
-      budget: budgetAnalysis,
+      forecast,
+      achievements,
+      risks,
+      budgets: {
+        totalBudget: budgetAnalysis.totalBudget,
+        totalSpent: budgetAnalysis.totalSpent,
+        remaining: budgetAnalysis.totalRemaining,
+        categories: budgetAnalysis.categories,
+        overspentCategories: budgetAnalysis.overspentCategories,
+        utilizationPercentage: budgetAnalysis.totalBudget > 0 ? Number(((budgetAnalysis.totalSpent / budgetAnalysis.totalBudget) * 100).toFixed(1)) : 0,
+        status: budgetAnalysis.totalBudget > 0 ? (budgetAnalysis.totalSpent <= budgetAnalysis.totalBudget ? "within_budget" : "overspent") : "no_budget"
+      },
+      budget: {
+        ...budgetAnalysis,
+        monthlyBudget: budgetAnalysis.totalBudget,
+        totalSpent: budgetAnalysis.totalSpent,
+        remaining: budgetAnalysis.totalRemaining,
+        categories: budgetAnalysis.categories,
+        overspentCategories: budgetAnalysis.overspentCategories,
+        nearLimitCategories: budgetAnalysis.categories.filter((item) => item.spentAmount > 0 && item.budgetAmount > 0 && (item.spentAmount / item.budgetAmount) * 100 >= 80),
+        status: budgetAnalysis.totalBudget > 0 ? (budgetAnalysis.totalSpent <= budgetAnalysis.totalBudget ? "within_budget" : "overspent") : "no_budget",
+        previousMonth: previousMonth || {
+          totalBudget: 0,
+          totalSpent: 0,
+          remaining: 0,
+          categories: []
+        }
+      },
       spending: {
         totalIncome: monthlyIncome,
         totalExpenses,
@@ -43,16 +163,292 @@ class FinancialCalculationService {
         topCategories,
         recurringExpenses,
         unnecessaryExpenses,
-        monthlyTrend: this.calculateMonthlyTrend(monthlyIncome, previousMonthlyIncome, totalExpenses, this.sumAmounts(previousMonthExpenseData))
+        monthlyTrend: this.calculateMonthlyTrend(monthlyIncome, previousMonthlyIncome, totalExpenses, previousMonthExpenseTotal),
+        categoryBreakdown: expenseBreakdown,
+        largestSpendingCategories: this.getTopCategories(categoryWiseExpenses),
+        billExpenses: billExpensesTotal,
+        nonBillExpenses: nonBillExpensesTotal
       },
-      goals: goalAnalysis,
-      emergencyFund,
-      investments: investmentAnalysis,
-      bills: billAnalysis,
-      forecast,
-      achievements,
-      risks
+      income: {
+        currentMonthTotal: monthlyIncome,
+        previousMonthTotal: previousMonthlyIncome,
+        transactions: Array.isArray(currentMonthIncome) ? currentMonthIncome.map((item) => this.sanitizeObject(item, ["amount", "source", "date", "notes"])) : [],
+        categories: incomeBreakdown,
+        recurring: this.findRecurringIncome(currentMonthIncome),
+        trend: this.calculateTrend(monthlyIncome, previousMonthlyIncome),
+        yearlyTotal: yearlyIncome
+      },
+      expenses: {
+        currentMonthTotal: totalExpenses,
+        previousMonthTotal: previousMonthExpenseTotal,
+        transactions: Array.isArray(expenseData) ? expenseData.map((item) => this.sanitizeObject(item, ["category", "subCategory", "amount", "date", "notes", "source", "billId", "billPaymentId"])) : [],
+        categories: expenseBreakdown,
+        categoryBreakdown: expenseBreakdown,
+        recurring: recurringExpenses,
+        trend: this.calculateTrend(totalExpenses, previousMonthExpenseTotal),
+        largestSpendingCategories: this.getTopCategories(categoryWiseExpenses),
+        recentTransactions: [...expenseData].sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0)).slice(0, 10).map((item) => this.sanitizeObject(item, ["category", "subCategory", "amount", "date", "notes", "source", "billId", "billPaymentId"])),
+        billPaymentsIncluded: Array.isArray(expenseData) ? expenseData.some((item) => item.source === "BILL" || item.billId || item.billPaymentId) : false,
+        billExpenses: billExpensesTotal,
+        nonBillExpenses: nonBillExpensesTotal,
+        billTransactions: billExpenses,
+        nonBillTransactions: nonBillExpenses
+      },
+      bills: {
+        ...billAnalysis,
+        upcoming: billBreakdown.upcoming,
+        overdue: billBreakdown.overdue,
+        paid: billBreakdown.paid,
+        recurring: billBreakdown.recurring,
+        currentMonthObligations: currentMonthBillObligations,
+        totalUpcomingAmount: billAnalysis.totalUpcomingAmount,
+        totalOverdueAmount: billBreakdown.overdue.reduce((sum, bill) => sum + Number(bill.amount || 0), 0),
+        totalPaidAmount: billBreakdown.paid.reduce((sum, bill) => sum + Number(bill.amount || 0), 0),
+        dueThisMonth: currentMonthBillObligations,
+        paidThisMonth: billBreakdown.paid.reduce((sum, bill) => sum + Number(bill.amount || 0), 0),
+        nextBill: billBreakdown.upcoming[0] || billBreakdown.overdue[0] || null
+      },
+      cashFlow: {
+        totalIncome: monthlyIncome,
+        totalExpenses,
+        billExpenses: billExpensesTotal,
+        nonBillExpenses: nonBillExpensesTotal,
+        savings: Math.max(0, totalSavings),
+        savingsRate,
+        investmentContributions: 0,
+        goalContributions: 0
+      },
+      goals: {
+        ...goalAnalysis,
+        active: activeGoals,
+        completed: completedGoals,
+        atRisk: atRiskGoals,
+        contributions: normalizedGoalData.map((goal) => ({
+          goalId: goal._id || goal.id || null,
+          goalName: goal.goalName || "Unnamed Goal",
+          targetAmount: Number(goal.targetAmount || 0),
+          currentAmount: Number(goal.currentAmount || 0),
+          progress: goal.targetAmount ? (Number(goal.currentAmount || 0) / Number(goal.targetAmount || 0)) * 100 : 0,
+          status: goal.status || "ACTIVE",
+          targetDate: goal.targetDate || null,
+          requiredContribution: Number(goal.targetAmount || 0) > 0 && Number(goal.currentAmount || 0) < Number(goal.targetAmount || 0) ? Math.max(0, Number(goal.targetAmount || 0) - Number(goal.currentAmount || 0)) : 0,
+          actualContribution: Number(goal.currentAmount || 0)
+        })),
+        emergencyFund: emergencyGoal
+      },
+      emergencyFund: {
+        ...emergencyFund,
+        goalId: emergencyGoal?.id || null,
+        goalName: emergencyGoal?.name || null,
+        targetAmount: emergencyFund.emergencyFundTarget,
+        currentAmount: emergencyFund.emergencyFundCurrent,
+        progress: emergencyFund.emergencyFundProgress,
+        requiredContribution: emergencyGoal?.requiredContribution || emergencyFund.emergencyFundRemaining,
+        monthlyContribution: emergencyGoal?.monthlyContribution || null,
+        status: emergencyFund.emergencyFundStatus
+      },
+      investments: {
+        ...investmentAnalysis,
+        summary: {
+          totalInvested: investmentAnalysis.totalInvested,
+          currentValue: investmentAnalysis.currentInvestmentValue,
+          gainLoss: investmentAnalysis.profitLoss,
+          gainLossPercentage: investmentAnalysis.investmentReturnPercent,
+          totalHoldings: investmentHoldings.length
+        },
+        holdings: investmentHoldings,
+        gold: this.findInvestmentDataByCategory(investmentData, "Gold"),
+        fd: this.findInvestmentDataByCategory(investmentData, "FD"),
+        rd: this.findInvestmentDataByCategory(investmentData, "RD"),
+        postOffice: this.findInvestmentDataByCategory(investmentData, "postOffice"),
+        ppf: this.findInvestmentDataByCategory(investmentData, "PPF"),
+        tBills: this.findInvestmentDataByCategory(investmentData, "T_BILL"),
+        allocation: portfolioAllocation,
+        gainLoss: investmentAnalysis.profitLoss,
+        gainLossPercentage: investmentAnalysis.investmentReturnPercent,
+        maturityUpcoming: investmentHoldings.filter((item) => item.maturityDate && new Date(item.maturityDate) > this.now && (new Date(item.maturityDate) - this.now) / (1000 * 60 * 60 * 24) <= 90),
+        recurringInvestments: investmentData.filter((item) => item.frequency && String(item.frequency).toLowerCase() !== "onetime")
+      },
+      investmentSummary: {
+        totalInvested: investmentTotalInvested,
+        totalCurrentValue: investmentCurrentValue,
+        totalGainLoss: investmentGainLoss,
+        totalGainLossPercentage: investmentGainLossPercentage,
+        numberOfHoldings: investmentHoldings.length,
+        profitableHoldings: investmentHoldings.filter((item) => Number(item.gainLoss || 0) > 0).length,
+        lossMakingHoldings: investmentHoldings.filter((item) => Number(item.gainLoss || 0) < 0).length
+      },
+      portfolioAllocation: portfolioAllocation,
+      wealth: wealthSummary,
+      liabilities: liabilitiesSummary,
+      previousMonth: previousMonth || {
+        income: previousMonthlyIncome,
+        expenses: previousMonthExpenseTotal,
+        savings: Math.max(0, previousMonthlyIncome - previousMonthExpenseTotal),
+        investments: wealthSummary?.summary?.totalInvestments || 0,
+        netWorth: wealthSummary?.summary?.netWorth || 0,
+        bills: billBreakdown.overdue.length + billBreakdown.upcoming.length,
+        budget: budgetAnalysis.totalBudget
+      },
+      investmentAllocation: portfolioAllocation,
+      financialHealthContext: {
+        savingsRate,
+        expenseToIncomeRatio: expenseRatio,
+        emergencyFundStatus: emergencyFund.emergencyFundStatus,
+        emergencyFundCoverage: emergencyFund.emergencyFundProgress,
+        debtLiabilityAmount: liabilitiesSummary.totalLiabilities,
+        investmentDiversification: portfolioAllocation.length,
+        goalRiskCount: atRiskGoals.length,
+        budgetOverspentCount: budgetAnalysis.overspentCategories.length,
+        overdueBillCount: billBreakdown.overdue.length
+      },
+      trends: {
+        income: this.calculateTrend(monthlyIncome, previousMonthlyIncome),
+        expenses: this.calculateTrend(totalExpenses, previousMonthExpenseTotal),
+        savings: this.calculateTrend(totalSavings, Math.max(0, previousMonthlyIncome - previousMonthExpenseTotal)),
+        netWorth: wealthSummary?.summary?.changePercentage || 0,
+        monthly: Array.isArray(wealthSummary?.netWorthGrowth?.data) ? wealthSummary.netWorthGrowth.data : []
+      },
+      monthlyForecast: {
+        ...forecast,
+        projectedIncome: forecast?.projectedIncome || monthlyIncome,
+        projectedExpenses: forecast?.projectedExpenses || totalExpenses,
+        projectedBillExpenses: billExpensesTotal,
+        projectedSavings: forecast?.projectedSavings || Math.max(0, totalSavings),
+        projectedInvestments: forecast?.projectedInvestments || 0,
+        projectedGoalContributions: forecast?.projectedGoalContributions || 0,
+        projectedRemainingCash: forecast?.projectedRemainingCash || Math.max(0, totalSavings)
+      }
     };
+
+    return aiContext;
+  }
+
+  sanitizeObject(item = {}, allowedFields = []) {
+    if (!item || typeof item !== "object") return {};
+    return Object.keys(item).reduce((acc, key) => {
+      if (allowedFields.includes(key)) {
+        acc[key] = item[key];
+      }
+      return acc;
+    }, {});
+  }
+
+  buildCategoryBreakdown(items = [], field = "category") {
+    const groups = {};
+    items.forEach((item) => {
+      const key = ((item && item[field]) || "Uncategorized").toString();
+      groups[key] = (groups[key] || 0) + Number(item.amount || 0);
+    });
+    const total = Object.values(groups).reduce((sum, value) => sum + Number(value || 0), 0);
+    return Object.entries(groups)
+      .map(([label, amount]) => ({
+        label,
+        amount: Number(amount || 0),
+        percentage: total > 0 ? Number(((Number(amount || 0) / total) * 100).toFixed(1)) : 0
+      }))
+      .sort((a, b) => b.amount - a.amount);
+  }
+
+  findRecurringIncome(items = []) {
+    const grouped = {};
+    items.forEach((item) => {
+      const key = ((item && item.source) || "Other").toString();
+      grouped[key] = (grouped[key] || 0) + Number(item.amount || 0);
+    });
+    return Object.entries(grouped)
+      .map(([source, amount]) => ({ source, amount: Number(amount || 0) }))
+      .sort((a, b) => b.amount - a.amount);
+  }
+
+  calculateTrend(currentValue, previousValue) {
+    if (!previousValue || Number(previousValue) === 0) {
+      return currentValue > 0 ? 100 : 0;
+    }
+    return Number((((Number(currentValue) - Number(previousValue)) / Number(previousValue)) * 100).toFixed(1));
+  }
+
+  buildLiabilitiesSummary(liabilitiesData = []) {
+    const loans = Array.isArray(liabilitiesData) ? liabilitiesData : [];
+    const totalLiabilities = loans.reduce((sum, loan) => sum + Math.max(0, Number(loan.amount || 0) - Number(loan.amountSettled || 0)), 0);
+    return {
+      totalLiabilities,
+      outstandingLoans: loans.filter((loan) => Math.max(0, Number(loan.amount || 0) - Number(loan.amountSettled || 0)) > 0),
+      loans: loans.map((loan) => ({
+        id: loan._id || loan.id || null,
+        personName: loan.personName || null,
+        type: loan.type || null,
+        amount: Number(loan.amount || 0),
+        amountSettled: Number(loan.amountSettled || 0),
+        outstandingAmount: Math.max(0, Number(loan.amount || 0) - Number(loan.amountSettled || 0)),
+        dueDate: loan.dueDate || null,
+        status: loan.status || null
+      }))
+    };
+  }
+
+  buildInvestmentHoldings(investmentData = []) {
+    return (Array.isArray(investmentData) ? investmentData : []).map((item) => {
+      const investedAmount = Number(item.amountInvested || item.fd?.principalAmount || item.rd?.monthlyInstallment || 0);
+      const currentValue = Number(item.currentValue || 0);
+      const gainLoss = Number(item.profitLoss != null ? item.profitLoss : currentValue - investedAmount);
+      const gainLossPercentage = investedAmount > 0 ? Number(((gainLoss / investedAmount) * 100).toFixed(1)) : 0;
+      return {
+        category: item.category || "Others",
+        name: item.investmentName || item.accountName || item.category || "Investment",
+        investedAmount,
+        currentValue,
+        gainLoss,
+        gainLossPercentage,
+        status: item.status || "ACTIVE",
+        purchaseDate: item.purchaseDate || item.investmentDate || item.fd?.startDate || item.rd?.startDate || null,
+        maturityDate: item.maturityDate || item.fd?.maturityDate || item.rd?.maturityDate || null,
+        interestRate: item.interestRate ?? item.fd?.interestRate ?? item.rd?.interestRate ?? null,
+        tenure: item.tenureMonths ?? item.fd?.tenureMonths ?? item.rd?.tenureMonths ?? null,
+        frequency: item.frequency || null,
+        valuationStatus: this.getValuationStatus(item.lastUpdated)
+      };
+    });
+  }
+
+  findInvestmentDataByCategory(investmentData = [], category) {
+    const items = (Array.isArray(investmentData) ? investmentData : []).filter((item) => String(item.category || "").toLowerCase() === String(category || "").toLowerCase() || String(item.scheme || "").toLowerCase() === String(category || "").toLowerCase());
+    if (!items.length) return null;
+    return items.map((item) => ({
+      name: item.investmentName || item.accountName || item.scheme || item.category,
+      category: item.category || item.scheme || category,
+      investedAmount: Number(item.amountInvested || item.fd?.principalAmount || item.rd?.monthlyInstallment || 0),
+      currentValue: Number(item.currentValue || 0),
+      gainLoss: Number(item.profitLoss != null ? item.profitLoss : (Number(item.currentValue || 0) - Number(item.amountInvested || 0))),
+      gainLossPercentage: Number(item.amountInvested) > 0 ? Number((((Number(item.currentValue || 0) - Number(item.amountInvested || 0)) / Number(item.amountInvested || 0)) * 100).toFixed(1)) : 0,
+      interestRate: item.interestRate ?? item.fd?.interestRate ?? item.rd?.interestRate ?? null,
+      maturityDate: item.maturityDate || item.fd?.maturityDate || item.rd?.maturityDate || null,
+      status: item.status || "ACTIVE",
+      valuationStatus: this.getValuationStatus(item.lastUpdated)
+    }));
+  }
+
+  getValuationStatus(lastUpdated) {
+    if (!lastUpdated) return "UNAVAILABLE";
+    const ageHours = (Date.now() - new Date(lastUpdated).getTime()) / (1000 * 60 * 60);
+    if (ageHours > 48) return "STALE";
+    return "FRESH";
+  }
+
+  buildInvestmentAllocation(investmentData = []) {
+    const grouped = {};
+    (Array.isArray(investmentData) ? investmentData : []).forEach((item) => {
+      const category = item.category || "Others";
+      grouped[category] = (grouped[category] || 0) + Number(item.currentValue || 0);
+    });
+    const total = Object.values(grouped).reduce((sum, value) => sum + Number(value || 0), 0);
+    return Object.entries(grouped)
+      .map(([category, value]) => ({
+        category,
+        value: Number(value || 0),
+        percentage: total > 0 ? Number(((Number(value || 0) / total) * 100).toFixed(1)) : 0
+      }))
+      .sort((a, b) => b.value - a.value);
   }
 
   sumAmounts(items = [], field = "amount") {

@@ -25,21 +25,82 @@ exports.getExpenses = async (req, res) => {
     const { monthRange } = req;
     const match = {};
     // require auth: show only for user's family
-    if (req.user && req.user.familyId) match.familyId = req.user.familyId;
+    const familyId = req.user && req.user.familyId ? req.user.familyId : null;
+    if (familyId) match.familyId = familyId;
     if (monthRange && monthRange.startDate && monthRange.endDate) {
       match.date = { $gte: monthRange.startDate, $lte: monthRange.endDate };
     }
+
+    // Fetch expense documents first and populate bill title when available
     const expenses = await Expense.find(match)
       .sort({ date: -1 })
       .populate("createdBy", "name")
+      .populate("billId", "title")
       .lean();
 
+    // Build response entries from expenses, including billTitle when available
     const expensesWithCreator = expenses.map((expense) => ({
       ...expense,
-      createdByName: expense.createdBy?.name || null
+      createdByName: expense.createdBy?.name || null,
+      billTitle: expense.billId?.title || null
     }));
 
-    res.json(expensesWithCreator);
+    // Additionally, include any Payments (bill payments) in the same date range that do not yet have an Expense record
+    // This ensures the Expenses API lists bill payments even before a migration or expense-generation has run.
+    try {
+      const Payment = require("../models/Payment");
+
+      // Find all billPaymentIds already represented as expenses
+      const representedPaymentIds = expenses
+        .filter(e => e.source === "BILL" && e.billPaymentId)
+        .map(e => String(e.billPaymentId));
+
+      // Build payment query matching family and paidDate range; exclude those already represented
+      const paymentQuery = {};
+      if (familyId) paymentQuery.familyId = familyId;
+      if (monthRange && monthRange.startDate && monthRange.endDate) {
+        paymentQuery.paidDate = { $gte: monthRange.startDate, $lte: monthRange.endDate };
+      }
+      if (representedPaymentIds.length > 0) paymentQuery._id = { $nin: representedPaymentIds };
+
+      const unmatchedPayments = await Payment.find(paymentQuery)
+        .sort({ paidDate: -1 })
+        .populate("createdBy", "name")
+        .populate("billId", "title")
+        .lean();
+
+      // Map payments into expense-like objects (non-persistent)
+      const paymentAsExpenses = unmatchedPayments.map(p => ({
+        _id: `payment-${p._id}`,
+        category: undefined,
+        subCategory: undefined,
+        amount: p.amount,
+        date: p.paidDate,
+        notes: p.notes || undefined,
+        familyId: p.familyId,
+        createdBy: p.createdBy,
+        createdByName: p.createdBy?.name || null,
+        source: "BILL",
+        billId: p.billId || null,
+        billPaymentId: p._id,
+        billTitle: p.billId?.title || null,
+        // mark as synthetic so callers can tell it's not stored in expenses collection
+        _syntheticPayment: true
+      }));
+
+      // Merge and sort by date descending
+      const merged = [...expensesWithCreator, ...paymentAsExpenses].sort((a, b) => {
+        const da = new Date(a.date || a.paidDate || 0).getTime();
+        const db = new Date(b.date || b.paidDate || 0).getTime();
+        return db - da;
+      });
+
+      return res.json(merged);
+    } catch (innerErr) {
+      // If payments can't be fetched for any reason, fall back to returning stored expenses only
+      console.error("Error while fetching payments for expense merge:", innerErr);
+      return res.json(expensesWithCreator);
+    }
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Failed to fetch expenses" });

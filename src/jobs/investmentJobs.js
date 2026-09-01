@@ -3,6 +3,9 @@ const investmentService = require("../services/investment.service");
 const NotificationToken = require("../models/NotificationToken");
 const { sendNotification } = require("../services/notification.service");
 const socketService = require("../services/socketService");
+const Investment = require("../models/Investment");
+const goldPriceService = require("../services/goldPrice.service");
+const { calculateNextPurchaseDate, getRecurringCycleKey } = require("../utils/recurringDate.util");
 
 /**
  * Send investment reminders for investments due today
@@ -59,8 +62,124 @@ const sendInvestmentReminders = async () => {
 };
 
 /**
+ * Process recurring gold investments that are due
+ */
+const processGoldRecurringInvestments = async () => {
+  try {
+    const now = new Date();
+    const frequencies = ["Monthly", "Quarterly", "HalfYearly", "Yearly"];
+
+    const investments = await Investment.find({
+      category: "Gold",
+      frequency: { $in: frequencies },
+      status: "ACTIVE",
+      nextPurchaseDate: { $lte: now }
+    }).lean();
+
+    console.log(`Found ${investments.length} recurring gold investments to process`);
+
+    for (const inv of investments) {
+      try {
+        // Compute cycle key to avoid duplicate processing for same cycle
+        const cycleKey = getRecurringCycleKey(inv.nextPurchaseDate || inv.purchaseDate, inv.frequency);
+
+        // Fetch rate
+        const purity = inv.gold && inv.gold.purity ? inv.gold.purity : "24K";
+        const goldRate = await goldPriceService.getGoldRate(purity, "INR");
+        const weight = goldPriceService.calculateWeight(inv.amountInvested, goldRate.ratePerGram);
+
+        // Create historical transaction payload
+        const payload = {
+          familyId: inv.familyId,
+          userId: inv.userId,
+          investmentName: inv.investmentName || "Recurring Gold Investment",
+          category: "Gold",
+          amountInvested: inv.amountInvested,
+          currentValue: inv.amountInvested || 0,
+          platform: inv.platform || null,
+          frequency: "OneTime",
+          purchaseDate: new Date(),
+          reminderEnabled: false,
+          reminderDate: null,
+          notes: `Recurring gold investment for cycle ${cycleKey}`,
+          status: "ACTIVE",
+          gold: {
+            purity,
+            ratePerGram: goldRate.ratePerGram,
+            weightGrams: weight,
+            currency: "INR",
+            rateTimestamp: new Date(goldRate.timestamp),
+            rateSource: goldRate.source,
+            isEstimatedWeight: true
+          },
+          recurringParentId: inv._id,
+          recurringCycleKey: cycleKey
+        };
+
+        try {
+          // Attempt to insert. Unique index on (recurringParentId, recurringCycleKey) prevents duplicates.
+          const created = new Investment(payload);
+          await created.save();
+
+          // Notify family via sockets
+          socketService.emitToFamily(inv.familyId.toString(), "investment:created", { investment: created });
+          console.log(`Created recurring gold transaction for parent ${inv._id} cycle ${cycleKey}`);
+        } catch (err) {
+          // Duplicate key or other save error - log and continue
+          if (err && err.code === 11000) {
+            console.log(`Skipping duplicate recurring transaction for parent ${inv._id} cycle ${cycleKey}`);
+          } else {
+            console.error(`Failed to create recurring transaction for ${inv._id}:`, err.message || err);
+          }
+        }
+
+        // Update parent investment nextPurchaseDate and lastProcessedAt
+        const nextDate = calculateNextPurchaseDate(inv.nextPurchaseDate || inv.purchaseDate, inv.frequency) || null;
+        await Investment.updateOne({ _id: inv._id }, { nextPurchaseDate: nextDate, lastProcessedAt: new Date() });
+      } catch (err) {
+        console.error(`Error processing recurring gold investment ${inv._id}:`, err.message || err);
+      }
+    }
+  } catch (error) {
+    console.error("Recurring gold investment job failed:", error);
+  }
+};
+
+/**
  * Start all investment scheduled jobs
  */
+const checkPostOfficeMaturityReminders = async () => {
+  try {
+    const investments = await Investment.find({
+      category: { $in: ["postOffice", "PPF", "T_BILL"] },
+      status: "ACTIVE",
+      maturityDate: { $ne: null },
+      isDeleted: false
+    }).populate("userId", "name email").lean();
+
+    const today = new Date();
+    for (const investment of investments) {
+      if (!investment.maturityDate) continue;
+      const maturityDate = new Date(investment.maturityDate);
+      const diffDays = Math.ceil((maturityDate - today) / (1000 * 60 * 60 * 24));
+      if (diffDays < 0 || diffDays > 30) continue;
+
+      const tokens = await NotificationToken.find({ userId: investment.userId && investment.userId._id ? investment.userId._id : investment.userId }).distinct("token");
+      const label = investment.category === "T_BILL" ? "T-Bill" : investment.category === "PPF" ? "PPF" : (investment.scheme || "Post Office");
+      const title = `${label} maturity reminder`;
+      const body = `${investment.investmentName} (${label}) matures in ${diffDays} day(s).`;
+      if (tokens.length > 0) {
+        await sendNotification(tokens, title, body, {
+          investmentId: investment._id.toString(),
+          type: "maturity_reminder"
+        });
+      }
+    }
+  } catch (error) {
+    console.error("Maturity reminder job failed:", error.message || error);
+  }
+};
+
 const startInvestmentJobs = () => {
   // Run investment reminders every day at 8:00 AM
   cron.schedule("0 8 * * *", () => {
@@ -68,10 +187,23 @@ const startInvestmentJobs = () => {
     sendInvestmentReminders();
   });
 
+  cron.schedule("0 9 * * *", () => {
+    console.log("Running daily post office maturity reminder job...");
+    checkPostOfficeMaturityReminders();
+  });
+
+  // Run recurring gold processing once a day at 02:00 AM
+  cron.schedule("0 2 * * *", () => {
+    console.log("Running daily recurring gold investment job...");
+    processGoldRecurringInvestments();
+  });
+
   console.log("Investment scheduled jobs started");
 };
 
 module.exports = {
   sendInvestmentReminders,
-  startInvestmentJobs
+  startInvestmentJobs,
+  processGoldRecurringInvestments,
+  checkPostOfficeMaturityReminders
 };
