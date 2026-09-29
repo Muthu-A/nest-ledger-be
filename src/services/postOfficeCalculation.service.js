@@ -107,7 +107,8 @@ class PostOfficeCalculationService {
     return resolved;
   }
 
-  calculateTD(investment) {
+  calculateTD(investment, asOfDate) {
+    const effectiveAsOfDate = asOfDate ? new Date(asOfDate) : new Date();
     const amountInvested = toNumber(investment.amountInvested, "amountInvested");
     if (!(amountInvested > 0)) throw new Error("amountInvested must be > 0");
 
@@ -121,7 +122,7 @@ class PostOfficeCalculationService {
     const investmentDate = investment.investmentDate || investment.purchaseDate;
     const maturityDate = addYears(investmentDate, tenureYears);
     const maturityValue = calculateTermValue(amountInvested, rate, tenureYears);
-    const currentValue = calculateCurrentValue(amountInvested, rate, investmentDate, maturityDate, new Date());
+    const currentValue = calculateCurrentValue(amountInvested, rate, investmentDate, maturityDate, effectiveAsOfDate);
 
     return {
       amountInvested: Number(amountInvested.toFixed(2)),
@@ -132,7 +133,8 @@ class PostOfficeCalculationService {
     };
   }
 
-  calculateNSC(investment) {
+  calculateNSC(investment, asOfDate) {
+    const effectiveAsOfDate = asOfDate ? new Date(asOfDate) : new Date();
     const amountInvested = toNumber(investment.amountInvested, "amountInvested");
     const rateSnapshot = this.resolveRateSnapshot(investment);
     const rate = Number(rateSnapshot.rate);
@@ -144,7 +146,7 @@ class PostOfficeCalculationService {
     }
     const maturityDate = addYears(investmentDate, tenureYears);
     const maturityValue = calculateTermValue(amountInvested, rate, tenureYears);
-    const currentValue = calculateCurrentValue(amountInvested, rate, investmentDate, maturityDate, new Date());
+    const currentValue = calculateCurrentValue(amountInvested, rate, investmentDate, maturityDate, effectiveAsOfDate);
 
     return {
       amountInvested: Number(amountInvested.toFixed(2)),
@@ -157,7 +159,8 @@ class PostOfficeCalculationService {
     };
   }
 
-  calculateKVP(investment) {
+  calculateKVP(investment, asOfDate) {
+    const effectiveAsOfDate = asOfDate ? new Date(asOfDate) : new Date();
     const amountInvested = toNumber(investment.amountInvested, "amountInvested");
     const rateSnapshot = this.resolveRateSnapshot(investment);
     const rate = Number(rateSnapshot.rate);
@@ -165,7 +168,7 @@ class PostOfficeCalculationService {
     const maturityMonths = Number(investment.maturityMonths || 115);
     const maturityDate = addMonths(investmentDate, maturityMonths);
     const maturityValue = calculateTermValue(amountInvested, rate, maturityMonths / 12);
-    const currentValue = calculateCurrentValue(amountInvested, rate, investmentDate, maturityDate, new Date());
+    const currentValue = calculateCurrentValue(amountInvested, rate, investmentDate, maturityDate, effectiveAsOfDate);
 
     return {
       amountInvested: Number(amountInvested.toFixed(2)),
@@ -178,7 +181,8 @@ class PostOfficeCalculationService {
     };
   }
 
-  calculateMIS(investment) {
+  calculateMIS(investment, asOfDate) {
+    const effectiveAsOfDate = asOfDate ? new Date(asOfDate) : new Date();
     const amountInvested = toNumber(investment.amountInvested, "amountInvested");
     const rateSnapshot = this.resolveRateSnapshot(investment);
     const rate = Number(rateSnapshot.rate);
@@ -191,7 +195,7 @@ class PostOfficeCalculationService {
     const maturityDate = addYears(investmentDate, tenureYears);
     const maturityMonths = Math.max(0, tenureYears * 12);
     const monthlyInterest = (amountInvested * rate) / 100 / 12;
-    const elapsedMonths = getMonthsElapsed(investmentDate, new Date());
+    const elapsedMonths = getMonthsElapsed(investmentDate, effectiveAsOfDate);
     const paidMonths = Math.min(elapsedMonths, maturityMonths);
     // Per product rules, monthly interest is paid out and should NOT be added to principal/currentValue
     const currentValue = amountInvested;
@@ -212,7 +216,8 @@ class PostOfficeCalculationService {
     };
   }
 
-  calculatePPF(investment) {
+  calculatePPF(investment, asOfDate) {
+    const effectiveAsOfDate = asOfDate ? new Date(asOfDate) : new Date();
     const amountInvested = toNumber(investment.amountInvested, "amountInvested");
     if (!Array.isArray(investment.contributions) || investment.contributions.length === 0) {
       throw new Error("PPF contributions are required");
@@ -221,7 +226,7 @@ class PostOfficeCalculationService {
     const rateSnapshot = this.resolveRateSnapshot(investment);
     const rate = Number(rateSnapshot.rate);
     const maturityDate = investment.maturityDate || addYears(investment.accountOpeningDate || investment.investmentDate || investment.purchaseDate, 15);
-    const contributionMetrics = calculateContributionValues(investment.contributions, rate, investment.accountOpeningDate || investment.investmentDate || investment.purchaseDate, maturityDate, new Date());
+    const contributionMetrics = calculateContributionValues(investment.contributions, rate, investment.accountOpeningDate || investment.investmentDate || investment.purchaseDate, maturityDate, effectiveAsOfDate);
 
     return {
       amountInvested: Number(amountInvested.toFixed(2)),
@@ -235,7 +240,8 @@ class PostOfficeCalculationService {
     };
   }
 
-  calculateSCSS(investment) {
+  calculateSCSS(investment, asOfDate) {
+    const effectiveAsOfDate = asOfDate ? new Date(asOfDate) : new Date();
     const amountInvested = toNumber(investment.amountInvested, "amountInvested");
     const rateSnapshot = this.resolveRateSnapshot(investment);
     const rate = Number(rateSnapshot.rate);
@@ -248,7 +254,7 @@ class PostOfficeCalculationService {
     const maturityDate = investment.maturityDate || addYears(investmentDate, tenureYears);
     const maturityMonths = Math.max(0, tenureYears * 12);
     const quarterlyInterest = (amountInvested * rate) / 100 / 4;
-    const elapsedMonths = getMonthsElapsed(investmentDate, new Date());
+    const elapsedMonths = getMonthsElapsed(investmentDate, effectiveAsOfDate);
     const paidQuarters = Math.floor(Math.min(elapsedMonths, maturityMonths) / 3);
     // Quarterly interest is paid out and should NOT be added to principal/currentValue
     const currentValue = amountInvested;
@@ -269,7 +275,8 @@ class PostOfficeCalculationService {
     };
   }
 
-  calculateSSA(investment) {
+  calculateSSA(investment, asOfDate) {
+    const effectiveAsOfDate = asOfDate ? new Date(asOfDate) : new Date();
     const amountInvested = toNumber(investment.amountInvested, "amountInvested");
     if (!Array.isArray(investment.contributions) || investment.contributions.length === 0) {
       throw new Error("SSA contributions are required");
@@ -279,7 +286,7 @@ class PostOfficeCalculationService {
     const rate = Number(rateSnapshot.rate);
     const accountOpeningDate = investment.accountOpeningDate || investment.investmentDate || investment.purchaseDate;
     const maturityDate = investment.maturityDate || addYears(accountOpeningDate, 21);
-    const contributionMetrics = calculateContributionValues(investment.contributions, rate, accountOpeningDate, maturityDate, new Date());
+    const contributionMetrics = calculateContributionValues(investment.contributions, rate, accountOpeningDate, maturityDate, effectiveAsOfDate);
 
     return {
       amountInvested: Number(amountInvested.toFixed(2)),
@@ -293,7 +300,7 @@ class PostOfficeCalculationService {
     };
   }
 
-  calculate(investment) {
+  calculate(investment, asOfDate) {
     if (!investment || !investment.scheme) {
       throw new Error("Investment scheme is required");
     }
@@ -301,19 +308,19 @@ class PostOfficeCalculationService {
     const scheme = String(investment.scheme).toUpperCase();
     switch (scheme) {
       case "TD":
-        return this.calculateTD(investment);
+        return this.calculateTD(investment, asOfDate);
       case "NSC":
-        return this.calculateNSC(investment);
+        return this.calculateNSC(investment, asOfDate);
       case "KVP":
-        return this.calculateKVP(investment);
+        return this.calculateKVP(investment, asOfDate);
       case "MIS":
-        return this.calculateMIS(investment);
+        return this.calculateMIS(investment, asOfDate);
       case "PPF":
-        return this.calculatePPF(investment);
+        return this.calculatePPF(investment, asOfDate);
       case "SCSS":
-        return this.calculateSCSS(investment);
+        return this.calculateSCSS(investment, asOfDate);
       case "SSA":
-        return this.calculateSSA(investment);
+        return this.calculateSSA(investment, asOfDate);
       default:
         throw new Error("Unsupported Post Office scheme");
     }

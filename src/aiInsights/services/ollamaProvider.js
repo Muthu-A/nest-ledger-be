@@ -14,12 +14,6 @@ class OllamaProvider extends AIProvider {
       prompt,
       stream: false
     };
-    if (process.env.NODE_ENV !== "production") {
-      console.log("=== AI PROVIDER DEBUG ===");
-      console.log("Exact request body sent to Ollama:");
-      console.log(JSON.stringify(requestBody, null, 2));
-    }
-
     const response = await fetch(`${this.baseUrl}/api/generate`, {
       method: "POST",
       headers: {
@@ -34,10 +28,6 @@ class OllamaProvider extends AIProvider {
 
     const data = await response.json();
     const rawResponse = data.response || "";
-    if (process.env.NODE_ENV !== "production") {
-      console.log("Raw AI response from Ollama:");
-      console.log(rawResponse);
-    }
     return rawResponse;
   }
 }

@@ -5,13 +5,13 @@ const Budget = require("../../models/Budget");
 const Goal = require("../../models/Goal");
 const Investment = require("../../models/Investment");
 const Bill = require("../../models/Bill");
-const { OllamaProvider } = require("./ollamaProvider");
+const { createAIProvider } = require("./providerFactory");
 const { PRIORITY, CATEGORIES, CACHE_TTL_MS } = require("../types");
 
 class AiInsightsService {
   constructor() {
     this.cache = new Map();
-    this.provider = new OllamaProvider();
+    this.provider = createAIProvider();
   }
 
   async getInsightsForFamily(familyId) {
@@ -140,7 +140,7 @@ class AiInsightsService {
         return this.normalizeInsights(parsed.insights, fallbackInsights);
       }
     } catch (error) {
-      console.warn("Ollama AI insights unavailable, using fallback rules", error.message);
+      console.warn("AI insights unavailable, using fallback rules", error.message);
     }
 
     return fallbackInsights;

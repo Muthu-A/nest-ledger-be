@@ -264,11 +264,12 @@ async function enrichFDOrRDInvestmentResponse(investment) {
  */
 exports.createInvestment = async (req, res) => {
   try {
-    const { investmentName, category, amountInvested, currentValue, platform, frequency, purchaseDate, reminderEnabled: reminderEnabledRaw, reminderDate, notes, isAutoMark } = req.body;
+    const { investmentName, category, amountInvested, currentValue, platform, frequency, purchaseDate, reminderEnabled: reminderEnabledRaw, reminderDate, notes, isAutoMark, autopayEnabled: autopayEnabledRaw, autopayEnabledAt } = req.body;
 
     const normalizedCategory = normalizeCategory(category);
     const normalizedFrequency = normalizeFrequency(frequency);
     const reminderEnabled = parseBoolean(reminderEnabledRaw);
+    const autopayEnabled = autopayEnabledRaw !== undefined && autopayEnabledRaw !== null ? parseBoolean(autopayEnabledRaw) : false;
 
     // Validation
     const isFD = String(normalizedCategory).toLowerCase() === "fd";
@@ -322,7 +323,12 @@ exports.createInvestment = async (req, res) => {
       reminderEnabled,
       reminderDate: reminderEnabled && reminderDate ? new Date(reminderDate) : null,
       notes: notes?.trim() || null,
-      status: "ACTIVE"
+      status: "ACTIVE",
+      autopayEnabled: Boolean(autopayEnabled),
+      autopayEnabledAt: autopayEnabled ? new Date(autopayEnabledAt || purchaseDate) : null,
+      autopayDisabledAt: autopayEnabled ? null : (req.body.autopayDisabledAt ? new Date(req.body.autopayDisabledAt) : null),
+      autopayUpdatedBy: req.user._id,
+      autopayVersion: autopayEnabled ? 1 : 0
     };
 
     // FD / RD / Post Office specific handling
@@ -1177,11 +1183,12 @@ exports.getInvestmentCalculation = async (req, res) => {
 exports.updateInvestment = async (req, res) => {
   try {
     const { id } = req.params;
-    const { investmentName, category, amountInvested, currentValue, platform, frequency, purchaseDate, reminderEnabled: reminderEnabledRaw, reminderDate, notes, status, isGrouped } = req.body;
+    const { investmentName, category, amountInvested, currentValue, platform, frequency, purchaseDate, reminderEnabled: reminderEnabledRaw, reminderDate, notes, status, isGrouped, autopayEnabled: autopayEnabledRaw, autopayEnabledAt, autopayDisabledAt } = req.body;
 
     const normalizedCategory = category ? normalizeCategory(category) : null;
     const normalizedFrequency = frequency ? normalizeFrequency(frequency) : null;
     const reminderEnabled = reminderEnabledRaw !== undefined && reminderEnabledRaw !== null ? parseBoolean(reminderEnabledRaw) : null;
+    const autopayEnabled = autopayEnabledRaw !== undefined && autopayEnabledRaw !== null ? parseBoolean(autopayEnabledRaw) : null;
 
     // Validation
     if (amountInvested != null && amountInvested < 0) {
@@ -1234,6 +1241,15 @@ exports.updateInvestment = async (req, res) => {
     }
     if (notes != null) updates.notes = notes.trim();
     if (status) updates.status = status;
+    if (autopayEnabled !== null) {
+      const nextEnabledAt = autopayEnabled ? (autopayEnabledAt ? new Date(autopayEnabledAt) : new Date()) : null;
+      const nextDisabledAt = autopayEnabled ? null : (autopayDisabledAt ? new Date(autopayDisabledAt) : new Date());
+      updates.autopayEnabled = Boolean(autopayEnabled);
+      updates.autopayEnabledAt = nextEnabledAt;
+      updates.autopayDisabledAt = nextDisabledAt;
+      updates.autopayUpdatedBy = req.user._id;
+      updates.autopayVersion = (Number(req.body.autopayVersion) || 0) + 1;
+    }
 
     const investment = await investmentService.updateInvestment(id, req.user.familyId, req.user._id, updates);
 

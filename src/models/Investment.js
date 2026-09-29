@@ -269,6 +269,30 @@ const investmentSchema = new mongoose.Schema(
     reminderDate: {
       type: Date
     },
+    autopayEnabled: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    autopayEnabledAt: {
+      type: Date,
+      default: null
+    },
+    autopayDisabledAt: {
+      type: Date,
+      default: null
+    },
+    autopayUpdatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true
+    },
+    autopayVersion: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
     notes: {
       type: String,
       trim: true
