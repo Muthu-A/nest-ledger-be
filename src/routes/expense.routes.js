@@ -8,10 +8,25 @@ const {
   getExpenseDashboard
 } = require("../controllers/expense.controller");
 const auth = require("../middlewares/auth.middleware");
-const monthMiddleware = require("../middlewares/month.middleware");
+const {
+  expenseDashboardPeriodMiddleware,
+  rejectExplicitDateRange,
+  monthCompatibilityMiddleware
+} = require("../middlewares/month.middleware");
 
-router.get("/dashboard", auth, monthMiddleware, getExpenseDashboard);
-router.get("/", auth, getExpenses);
+router.get(
+  "/dashboard",
+  auth,
+  expenseDashboardPeriodMiddleware,
+  getExpenseDashboard
+);
+router.get(
+  "/",
+  auth,
+  rejectExplicitDateRange,
+  monthCompatibilityMiddleware,
+  getExpenses
+);
 router.post("/", auth, createExpense);
 router.put("/:id", auth, updateExpense);
 router.delete("/:id", auth, deleteExpense);

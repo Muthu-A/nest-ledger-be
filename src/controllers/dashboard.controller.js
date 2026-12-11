@@ -4,6 +4,11 @@ const Loan = require("../models/Loan");
 const Investment = require("../models/Investment");
 const FundingLedgerEntry = require("../models/FundingLedgerEntry");
 const { EXPENSE_CATEGORIES, getCategoryInfo } = require("../utils/expenseCategories");
+const {
+  getMonthEndExclusiveUtc,
+  getMonthStartUtc,
+  parseReportingMonth
+} = require("../utils/businessPeriod");
 
 const MONTH_LABELS = [
   "Jan",
@@ -40,8 +45,8 @@ exports.getDashboardSummary = async (req, res) => {
       {
         $group: {
           _id: {
-            year: { $year: "$date" },
-            month: { $month: "$date" }
+            year: { $year: { date: "$date", timezone: "Asia/Kolkata" } },
+            month: { $month: { date: "$date", timezone: "Asia/Kolkata" } }
           },
           total: { $sum: "$amount" }
         }
@@ -55,8 +60,8 @@ exports.getDashboardSummary = async (req, res) => {
       {
         $group: {
           _id: {
-            year: { $year: "$date" },
-            month: { $month: "$date" },
+            year: { $year: { date: "$date", timezone: "Asia/Kolkata" } },
+            month: { $month: { date: "$date", timezone: "Asia/Kolkata" } },
             category: "$category"
           },
           total: { $sum: "$amount" }
@@ -163,14 +168,15 @@ exports.getDashboardSummary = async (req, res) => {
       {
         $group: {
           _id: {
-            year: { $year: "$investmentDate" },
-            month: { $month: "$investmentDate" }
+            year: { $year: { date: "$investmentDate", timezone: "Asia/Kolkata" } },
+            month: { $month: { date: "$investmentDate", timezone: "Asia/Kolkata" } }
           },
           totalInvested: { $sum: "$amountInvested" }
         }
       }
     ]);
 
+    const monthlyInvestmentsMap = new Map();
     if (fundingConsumptionData.length === 0) {
       legacyInvestmentData.forEach((item) => {
         const key = toMonthKey(item._id.year, item._id.month);
@@ -198,15 +204,13 @@ exports.getDashboardSummary = async (req, res) => {
       {
         $group: {
           _id: {
-            year: { $year: "$investmentDate" },
-            month: { $month: "$investmentDate" }
+            year: { $year: { date: "$investmentDate", timezone: "Asia/Kolkata" } },
+            month: { $month: { date: "$investmentDate", timezone: "Asia/Kolkata" } }
           },
           totalCurrentValue: { $sum: "$currentValue" }
         }
       }
     ]);
-
-    const monthlyInvestmentsMap = new Map();
 
     legacyInvestmentData.forEach((item) => {
       const key = toMonthKey(item._id.year, item._id.month);
@@ -368,7 +372,12 @@ exports.getDashboardSummary = async (req, res) => {
       });
 
       // Build monthlyExpenses array for the requested year (or current year)
-      const yearForMonthly = monthRange ? monthRange.year : new Date().getFullYear();
+      const currentBusinessYear = Number(
+        parseReportingMonth(null).slice(0, 4)
+      );
+      const yearForMonthly = monthRange
+        ? monthRange.year
+        : currentBusinessYear;
       const monthlyExpenses = MONTH_LABELS.map((label, idx) => {
         const key = toMonthKey(yearForMonthly, idx + 1);
         return {
@@ -397,7 +406,7 @@ exports.getRecentTransactions = async (req, res) => {
 
     const filter = { familyId: req.user.familyId };
     if (monthProvided && req.monthRange) {
-      filter.date = { $gte: req.monthRange.startDate, $lte: req.monthRange.endDate };
+      filter.date = { $gte: req.monthRange.startDate, $lt: req.monthRange.endDate };
     }
 
     const expenses = await Expense.find(filter).sort({ date: -1 }).limit(10).lean();
@@ -428,27 +437,42 @@ exports.getMonthlyExpenses = async (req, res) => {
     }
     
     const yearParam = req.query.year;
-    let year;
+    const defaultYear = Number(parseReportingMonth(null).slice(0, 4));
+    const parsedYear =
+      typeof yearParam === "string" && /^[0-9]{4}$/.test(yearParam)
+        ? Number(yearParam)
+        : NaN;
+    const year =
+      Number.isInteger(parsedYear) && parsedYear >= 1000 && parsedYear <= 9999
+        ? parsedYear
+        : defaultYear;
 
-    if (yearParam && /^\d{4}$/.test(yearParam)) {
-      year = parseInt(yearParam, 10);
-    } else {
-      year = new Date().getFullYear();
-    }
-
-    // Build UTC start/end for the year
-    const startOfYear = new Date(Date.UTC(year, 0, 1, 0, 0, 0, 0));
-    const endOfYear = new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999));
+    const startOfYear = getMonthStartUtc(`${year}-01`);
+    const endOfYearExclusive = getMonthEndExclusiveUtc(`${year}-12`);
 
     const expenseAgg = await Expense.aggregate([
-      { $match: { familyId: req.user.familyId, date: { $gte: startOfYear, $lte: endOfYear } } },
-      { $group: { _id: { month: { $month: "$date" } }, total: { $sum: "$amount" } } },
+      { $match: { familyId: req.user.familyId, date: { $gte: startOfYear, $lt: endOfYearExclusive } } },
+      {
+        $group: {
+          _id: {
+            month: { $month: { date: "$date", timezone: "Asia/Kolkata" } }
+          },
+          total: { $sum: "$amount" }
+        }
+      },
       { $project: { _id: 0, month: "$_id.month", total: 1 } }
     ]);
 
     const incomeAgg = await Income.aggregate([
-      { $match: { familyId: req.user.familyId, date: { $gte: startOfYear, $lte: endOfYear } } },
-      { $group: { _id: { month: { $month: "$date" } }, total: { $sum: "$amount" } } },
+      { $match: { familyId: req.user.familyId, date: { $gte: startOfYear, $lt: endOfYearExclusive } } },
+      {
+        $group: {
+          _id: {
+            month: { $month: { date: "$date", timezone: "Asia/Kolkata" } }
+          },
+          total: { $sum: "$amount" }
+        }
+      },
       { $project: { _id: 0, month: "$_id.month", total: 1 } }
     ]);
 
@@ -522,14 +546,21 @@ exports.getMonthlyExpenses = async (req, res) => {
           $expr: {
             $and: [
               { $gte: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, startOfYear] },
-              { $lte: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, endOfYear] }
+              { $lt: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, endOfYearExclusive] }
             ]
           }
         }
       },
       {
         $group: {
-          _id: { month: { $month: { $ifNull: ["$purchaseDate", "$investmentDate"] } } },
+          _id: {
+            month: {
+              $month: {
+                date: { $ifNull: ["$purchaseDate", "$investmentDate"] },
+                timezone: "Asia/Kolkata"
+              }
+            }
+          },
           currentValue: { $sum: "$currentValue" }
         }
       }
@@ -546,14 +577,21 @@ exports.getMonthlyExpenses = async (req, res) => {
           $expr: {
             $and: [
               { $gte: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, startOfYear] },
-              { $lte: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, endOfYear] }
+              { $lt: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, endOfYearExclusive] }
             ]
           }
         }
       },
       {
         $group: {
-          _id: { month: { $month: { $ifNull: ["$purchaseDate", "$investmentDate"] } } },
+          _id: {
+            month: {
+              $month: {
+                date: { $ifNull: ["$purchaseDate", "$investmentDate"] },
+                timezone: "Asia/Kolkata"
+              }
+            }
+          },
           investment: { $sum: "$amountInvested" }
         }
       }

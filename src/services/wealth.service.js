@@ -12,6 +12,17 @@ const tBillCalc = investmentCalculationsService.calculateTBill ? investmentCalcu
 const goldPriceService = require('./goldPrice.service');
 const Income = require('../models/Income');
 const Expense = require('../models/Expense');
+const {
+  buildReportingPeriod,
+  getPreviousMonth,
+  isCurrentBusinessMonth,
+  parseReportingMonth
+} = require('../utils/businessPeriod');
+const {
+  buildSnapshotTrend,
+  calculateHistoricalChange,
+  getExpectedTrendMonths
+} = require('./wealthSnapshotHistory');
 
 const DEFAULT_STALE_HOURS = Number(process.env.VALUATION_STALE_AFTER_HOURS || 48);
 
@@ -96,7 +107,7 @@ class WealthService {
     if (!familyId) throw new Error('familyId required');
 
     const shadowTraceId = `shadow-${Date.now()}-${process.pid}`;
-    const sourceVersion = financialCalculationService && financialCalculationService.CANONICAL_SHADOW_SOURCE_VERSION ? financialCalculationService.CANONICAL_SHADOW_SOURCE_VERSION : 'MISSING';
+    const sourceVersion = typeof financialCalculationService !== 'undefined' && financialCalculationService.CANONICAL_SHADOW_SOURCE_VERSION ? financialCalculationService.CANONICAL_SHADOW_SOURCE_VERSION : 'MISSING';
     console.log('[SHADOW_TRACE_START]', JSON.stringify({
       traceId: shadowTraceId,
       pid: process.pid,
@@ -104,14 +115,15 @@ class WealthService {
       sourceVersion
     }, null, 2));
 
-    const monthStart = new Date(asOfDate.getFullYear(), asOfDate.getMonth(), 1, 0, 0, 0, 0);
-    const monthEnd = new Date(asOfDate.getFullYear(), asOfDate.getMonth() + 1, 0, 23, 59, 59, 999);
+    const reportingPeriod = buildReportingPeriod(null, asOfDate);
+    const monthStart = reportingPeriod.start;
+    const monthEndExclusive = reportingPeriod.endExclusive;
 
     const [investments, loans, monthIncomes, monthExpenses] = await Promise.all([
       Investment.find({ familyId: familyId, isDeleted: false, status: 'ACTIVE' }).lean(),
       Loan.find({ familyId: familyId }).lean(),
-      Income.find({ familyId, date: { $gte: monthStart, $lte: monthEnd } }).lean(),
-      Expense.find({ familyId, date: { $gte: monthStart, $lte: monthEnd } }).lean()
+      Income.find({ familyId, date: { $gte: monthStart, $lt: monthEndExclusive } }).lean(),
+      Expense.find({ familyId, date: { $gte: monthStart, $lt: monthEndExclusive } }).lean()
     ]);
 
     // holdings by category aggregator
@@ -123,12 +135,21 @@ class WealthService {
 
     const monthIncome = monthIncomes.reduce((sum, item) => sum + Number(item.amount || 0), 0);
     const monthExpense = monthExpenses.reduce((sum, item) => sum + Number(item.amount || 0), 0);
-    const currentMonth = `${asOfDate.getFullYear()}-${String(asOfDate.getMonth() + 1).padStart(2, '0')}`;
+    const currentMonth = reportingPeriod.month;
+    const monthFormatter = new Intl.DateTimeFormat('en-US-u-nu-latn', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit'
+    });
     const monthInvestmentOutflow = investments.reduce((sum, item) => {
       const purchaseDate = item.purchaseDate || item.investmentDate;
       if (!purchaseDate) return sum;
       const date = new Date(purchaseDate);
-      const monthKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+      if (!Number.isFinite(date.getTime())) return sum;
+      const parts = monthFormatter.formatToParts(date);
+      const year = parts.find((part) => part.type === 'year')?.value;
+      const month = parts.find((part) => part.type === 'month')?.value;
+      const monthKey = `${year}-${month}`;
       return monthKey === currentMonth ? sum + Number(item.amountInvested || 0) : sum;
     }, 0);
 
@@ -447,37 +468,65 @@ class WealthService {
     };
   }
 
-  async getWealthSummary(familyId, asOfDate = new Date()) {
-    const calc = await this.calculateFamilyWealth(familyId, asOfDate);
-
-    // snapshots: last completed month
+  async getWealthSummary(
+    familyId,
+    asOfDate = new Date(),
+    selectedMonth = null
+  ) {
     const asOf = new Date(asOfDate);
-    const currentMonthKey = `${asOf.getFullYear()}-${String(asOf.getMonth()+1).padStart(2,'0')}`;
+    const reportingMonth = parseReportingMonth(selectedMonth, asOf);
 
-    // previous month
-    const prev = new Date(asOf);
-    prev.setMonth(prev.getMonth()-1);
-    const prevMonthKey = `${prev.getFullYear()}-${String(prev.getMonth()+1).padStart(2,'0')}`;
-
-    // fetch snapshots
-    const [prevSnapshot, last12] = await Promise.all([
-      WealthSnapshot.findOne({ familyId, snapshotDate: prevMonthKey }).lean(),
-      WealthSnapshot.find({ familyId }).sort({ snapshotDate: -1 }).limit(12).lean()
-    ]);
-
-    let changeAmount = null;
-    let changePercentage = null;
-    if (prevSnapshot && Number.isFinite(Number(prevSnapshot.netWorth))) {
-      changeAmount = Number((calc.netWorth - prevSnapshot.netWorth).toFixed(2));
-      if (prevSnapshot.netWorth === 0) changePercentage = 0;
-      else changePercentage = Number(((changeAmount / prevSnapshot.netWorth) * 100).toFixed(1));
+    if (!isCurrentBusinessMonth(reportingMonth, asOf)) {
+      const trend = await this.getSnapshotTrend(familyId, reportingMonth);
+      return this.buildHistoricalWealthSummary(
+        familyId,
+        reportingMonth,
+        trend
+      );
     }
 
-    const trendData = (last12 || []).map(s => ({ month: s.snapshotDate, label: s.snapshotDate.split('-')[1] || s.snapshotDate, netWorth: safeMoneyValue(s.netWorth), liquid: safeMoneyValue(s.liquidBalance), investments: safeMoneyValue(s.totalInvestments) })).reverse();
+    const calc = await this.calculateFamilyWealth(familyId, asOf);
+    const previousMonth = getPreviousMonth(reportingMonth);
+    const previousSnapshot = previousMonth
+      ? await WealthSnapshot.findOne({
+          familyId,
+          snapshotDate: previousMonth
+        }).lean()
+      : null;
+    let changeAmount = null;
+    let changePercentage = null;
+    if (
+      previousSnapshot &&
+      Number.isFinite(Number(previousSnapshot.netWorth))
+    ) {
+      changeAmount = Number(
+        (calc.netWorth - previousSnapshot.netWorth).toFixed(2)
+      );
+      changePercentage =
+        previousSnapshot.netWorth === 0
+          ? 0
+          : Number(
+              ((changeAmount / previousSnapshot.netWorth) * 100).toFixed(1)
+            );
+    }
+
+    const last12Snapshots = await WealthSnapshot.find({ familyId })
+      .sort({ snapshotDate: -1 })
+      .limit(12)
+      .lean();
+    const trendData = (last12Snapshots || [])
+      .map((snapshot) => ({
+        month: snapshot.snapshotDate,
+        label: snapshot.snapshotDate.split("-")[1] || snapshot.snapshotDate,
+        netWorth: safeMoneyValue(snapshot.netWorth),
+        liquid: safeMoneyValue(snapshot.liquidBalance),
+        investments: safeMoneyValue(snapshot.totalInvestments)
+      }))
+      .reverse();
     if (trendData.length === 0) {
       trendData.push({
-        month: currentMonthKey,
-        label: currentMonthKey,
+        month: reportingMonth,
+        label: reportingMonth,
         netWorth: calc.netWorth,
         liquid: calc.liquidBalance,
         investments: calc.totalInvestments
@@ -486,7 +535,7 @@ class WealthService {
 
     const netWorthGrowth = {
       historyAvailable: trendData.length > 0,
-      period: '12M',
+      period: "12M",
       data: trendData
     };
 
@@ -508,6 +557,62 @@ class WealthService {
       memberContribution: calc.memberContribution,
       holdingsByCategory: calc.holdingsByCategory,
       ownershipAvailable: calc.ownershipAvailable
+    };
+  }
+
+  async getSnapshotTrend(familyId, selectedMonth) {
+    const monthKeys = getExpectedTrendMonths(selectedMonth);
+    const candidates = await WealthSnapshot.find({
+      familyId,
+      snapshotDate: { $in: monthKeys }
+    }).lean();
+    return buildSnapshotTrend(candidates, familyId, selectedMonth);
+  }
+
+  buildHistoricalWealthSummary(familyId, selectedMonth, trend) {
+    const selected = trend.resolvedByMonth.get(selectedMonth);
+    const selectedMonthResolved = Boolean(selected);
+    const previousMonth = getPreviousMonth(selectedMonth);
+    const previous = previousMonth
+      ? trend.resolvedByMonth.get(previousMonth)
+      : null;
+    const change = calculateHistoricalChange(
+      selected?.snapshot,
+      previous?.snapshot,
+      selectedMonth,
+      previousMonth,
+      familyId
+    );
+    const summary = selected?.summary || null;
+    const { resolvedByMonth, ...netWorthGrowth } = trend;
+    if (!selectedMonthResolved) {
+      netWorthGrowth.historyAvailable = false;
+      netWorthGrowth.status = "unavailable";
+      netWorthGrowth.data = [];
+    }
+
+    return {
+      asOf: selectedMonth,
+      asOfType: 'snapshot_context',
+      selectedPeriod: selectedMonth,
+      selectedMonthResolved,
+      snapshotDate: selected?.snapshot.snapshotDate || null,
+      summary: {
+        netWorth: summary?.netWorth ?? null,
+        totalAssets: summary?.totalAssets ?? null,
+        totalInvestments: summary?.totalInvestments ?? null,
+        liquidBalance: summary?.liquidBalance ?? null,
+        otherAssets: summary?.otherAssets ?? null,
+        totalLiabilities: summary?.totalLiabilities ?? null,
+        loansOutstanding: null,
+        changeAmount: change.changeAmount,
+        changePercentage: change.changePercentage
+      },
+      netWorthGrowth,
+      composition: null,
+      memberContribution: null,
+      holdingsByCategory: null,
+      ownershipAvailable: null
     };
   }
 

@@ -7,7 +7,11 @@ async function getFinancialInsights(req, res) {
     }
 
     // Pass family and user context so the aiContext is built from the latest backend data.
-    const result = await financialInsightsService.getFinancialInsights(req.user.familyId, req.user._id || req.user.id, new Date());
+    const result = await financialInsightsService.getFinancialInsights(
+      req.user.familyId,
+      req.user._id || req.user.id,
+      req.period
+    );
     return res.json({ success: true, data: result });
   } catch (error) {
     console.error("getFinancialInsights error:", error);

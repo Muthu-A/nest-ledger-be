@@ -513,13 +513,18 @@ const getBillDashboard = async (req, res) => {
 const getBillCalendar = async (req, res) => {
   try {
     if (!requireFamilyContext(req, res)) return;
-    const { month, year } = req.query;
-    const now = new Date();
-    const selectedYear = Number(year) || now.getFullYear();
-    const selectedMonth = typeof month !== "undefined" ? Number(month) - 1 : now.getMonth();
-    const startDate = new Date(Date.UTC(selectedYear, selectedMonth, 1));
-    const endDate = new Date(Date.UTC(selectedYear, selectedMonth + 1, 0, 23, 59, 59, 999));
-    let bills = await Bill.find({ familyId: req.user.familyId, dueDate: { $gte: startDate, $lte: endDate } })
+    const period = req.billPeriod;
+    if (!period) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_PERIOD",
+        message: "Invalid month format. Use 1 through 12."
+      });
+    }
+    let bills = await Bill.find({
+      familyId: req.user.familyId,
+      dueDate: { $gte: period.start, $lt: period.endExclusive }
+    })
       .sort({ dueDate: 1 })
       .lean();
     bills = await attachPaidDateToBills(bills);
@@ -540,20 +545,20 @@ const getBillCalendar = async (req, res) => {
 const getBillSummary = async (req, res) => {
   try {
     if (!requireFamilyContext(req, res)) return;
-    const { month, year } = req.query;
-    const now = new Date();
-    const parsedYear = Number(year);
-    const selectedYear = Number.isInteger(parsedYear) ? parsedYear : now.getFullYear();
-    const parsedMonth = Number(month);
-    const selectedMonth = Number.isInteger(parsedMonth) ? parsedMonth - 1 : now.getMonth();
-    const startDate = new Date(selectedYear, selectedMonth, 1);
-    const endDate = new Date(selectedYear, selectedMonth + 1, 0, 23, 59, 59, 999);
+    const period = req.billPeriod;
+    if (!period) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_PERIOD",
+        message: "Invalid month format. Use 1 through 12."
+      });
+    }
     const familyId = req.user.familyId;
     const categoryBreakdown = await Bill.aggregate([
       {
         $match: {
           familyId,
-          dueDate: { $gte: startDate, $lte: endDate }
+          dueDate: { $gte: period.start, $lt: period.endExclusive }
         }
       },
       { $group: { _id: "$category", amount: { $sum: "$amount" } } },

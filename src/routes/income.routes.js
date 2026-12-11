@@ -8,8 +8,18 @@ const {
   deleteIncome
 } = require("../controllers/income.controller");
 const auth = require("../middlewares/auth.middleware");
+const {
+  rejectExplicitDateRange,
+  monthCompatibilityMiddleware
+} = require("../middlewares/month.middleware");
 
-router.get("/", auth, getIncomes);
+router.get(
+  "/",
+  auth,
+  rejectExplicitDateRange,
+  monthCompatibilityMiddleware,
+  getIncomes
+);
 router.post("/", auth, createIncome);
 router.put("/:id", auth, updateIncome);
 router.delete("/:id", auth, deleteIncome);

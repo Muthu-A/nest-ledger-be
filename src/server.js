@@ -60,9 +60,6 @@ app.use((req, res, next) => {
 // Limit request body size to prevent DoS
 app.use(express.json({ limit: "1mb" }));
 
-const monthMiddleware = require("./middlewares/month.middleware");
-app.use(monthMiddleware);
-
 connectDB();
 
 app.use("/api/auth", authRoutes);
@@ -85,16 +82,29 @@ app.use("/api/bug-reports", bugReportRoutes);
 app.use("/api/loans", loanRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/system/carry-forward", systemRoutes);
+app.use("/api/ai-insights/financial-insights", financialInsightsRoutes);
 app.use("/api/ai-insights", aiInsightsRoutes);
 app.use("/api/financial-insights", financialInsightsRoutes);
-app.use("/ai", aiInsightsRoutes);
 app.use("/ai/financial-insights", financialInsightsRoutes);
+app.use("/ai", aiInsightsRoutes);
 const socketRoutes = require("./routes/socket.routes");
 const { startNotificationJobs } = require("./jobs/notificationJobs");
 const { startInvestmentJobs } = require("./jobs/investmentJobs");
 app.use("/api/socket", socketRoutes);
-app.get("/api/summary", auth, getDashboardSummary);
-app.get("/api/recent", auth, getRecentTransactions);
+const monthCompatibilityMiddleware =
+  require("./middlewares/month.middleware").monthCompatibilityMiddleware;
+app.get(
+  "/api/summary",
+  auth,
+  monthCompatibilityMiddleware,
+  getDashboardSummary
+);
+app.get(
+  "/api/recent",
+  auth,
+  monthCompatibilityMiddleware,
+  getRecentTransactions
+);
 
 app.get("/", (req, res) => {
   res.send("Family Budget API Running");

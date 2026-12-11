@@ -3,6 +3,11 @@ const Expense = require("../models/Expense");
 const socketService = require("../services/socketService");
 const { makeActivityMessage } = require("../socket/socketEvents");
 const { getAllSubcategories } = require("../utils/expenseCategories");
+const {
+  getMonthEndExclusiveUtc,
+  getMonthStartUtc,
+  getPreviousMonth
+} = require("../utils/businessPeriod");
 
 const MONTH_LABELS = [
   "Jan",
@@ -19,16 +24,26 @@ const MONTH_LABELS = [
   "Dec"
 ];
 
+function offsetReportingMonth(monthKey, offset) {
+  const [year, month] = monthKey.split("-").map(Number);
+  const monthIndex = year * 12 + month - 1 + offset;
+  const minimumMonthIndex = 1000 * 12;
+  if (monthIndex < minimumMonthIndex) return null;
+  const targetYear = Math.floor(monthIndex / 12);
+  const targetMonth = (monthIndex % 12) + 1;
+  return `${targetYear}-${String(targetMonth).padStart(2, "0")}`;
+}
+
 exports.getExpenses = async (req, res) => {
   try {
-    // Use monthRange provided by middleware; defaults to current month
+    // Apply a range only when the caller supplied a reporting month.
     const { monthRange } = req;
     const match = {};
     // require auth: show only for user's family
     const familyId = req.user && req.user.familyId ? req.user.familyId : null;
     if (familyId) match.familyId = familyId;
     if (monthRange && monthRange.startDate && monthRange.endDate) {
-      match.date = { $gte: monthRange.startDate, $lte: monthRange.endDate };
+      match.date = { $gte: monthRange.startDate, $lt: monthRange.endDate };
     }
 
     // Fetch expense documents first and populate bill title when available
@@ -59,7 +74,7 @@ exports.getExpenses = async (req, res) => {
       const paymentQuery = {};
       if (familyId) paymentQuery.familyId = familyId;
       if (monthRange && monthRange.startDate && monthRange.endDate) {
-        paymentQuery.paidDate = { $gte: monthRange.startDate, $lte: monthRange.endDate };
+        paymentQuery.paidDate = { $gte: monthRange.startDate, $lt: monthRange.endDate };
       }
       if (representedPaymentIds.length > 0) paymentQuery._id = { $nin: representedPaymentIds };
 
@@ -259,23 +274,28 @@ exports.getExpenseDashboard = async (req, res) => {
     // familyMatch is either an ObjectId (for family) or null (personal context)
     const familyMatch = familyId ? new mongoose.Types.ObjectId(familyId) : null;
 
-    const { year, month, monthKey, startDate, endDate } = monthRange;
-
-    // Get previous month's start and end dates
-    const prevMonthDate = new Date(Date.UTC(year, month - 2, 1));
-    const prevMonthStart = new Date(Date.UTC(prevMonthDate.getUTCFullYear(), prevMonthDate.getUTCMonth(), 1));
-    const prevMonthEnd = new Date(Date.UTC(prevMonthDate.getUTCFullYear(), prevMonthDate.getUTCMonth() + 1, 0, 23, 59, 59, 999));
-
-    // Get last 3 months for average calculation (including current month)
-    const threeMonthsAgoDate = new Date(Date.UTC(year, month - 3, 1));
-    const threeMonthsStart = new Date(Date.UTC(threeMonthsAgoDate.getUTCFullYear(), threeMonthsAgoDate.getUTCMonth(), 1));
+    const { year, monthKey, startDate, endDate } = monthRange;
+    const previousMonth = getPreviousMonth(monthKey);
+    const rollingThreeMonthStart = offsetReportingMonth(monthKey, -2);
+    const previousThreeMonthStart = offsetReportingMonth(monthKey, -3);
+    const threeMonthSourceCoverageKnown = false;
+    const averageMonthlyExpenseStatus =
+      rollingThreeMonthStart && threeMonthSourceCoverageKnown
+        ? "available"
+        : "unavailable";
+    const averageChangePercentageStatus =
+      rollingThreeMonthStart &&
+      previousThreeMonthStart &&
+      threeMonthSourceCoverageKnown
+        ? "available"
+        : "unavailable";
 
     // Get current month expenses
     const currentMonthExpenses = await Expense.aggregate([
       {
         $match: {
           familyId: familyMatch,
-          date: { $gte: startDate, $lte: endDate }
+          date: { $gte: startDate, $lt: endDate }
         }
       },
       {
@@ -292,84 +312,42 @@ exports.getExpenseDashboard = async (req, res) => {
     const currentCount = currentMonthExpenses[0]?.count || 0;
 
     // Get previous month expenses
-    const prevMonthExpenses = await Expense.aggregate([
-      {
-        $match: {
-          familyId: new mongoose.Types.ObjectId(familyId),
-          date: { $gte: prevMonthStart, $lte: prevMonthEnd }
-        }
-      },
-      {
-        $group: {
-          _id: null,
-          total: { $sum: "$amount" }
-        }
-      }
-    ]);
-
-    const prevTotal = prevMonthExpenses[0]?.total || 0;
+    const prevMonthExpenses = previousMonth
+      ? await Expense.aggregate([
+          {
+            $match: {
+              familyId: familyMatch,
+              date: {
+                $gte: getMonthStartUtc(previousMonth),
+                $lt: getMonthEndExclusiveUtc(previousMonth)
+              }
+            }
+          },
+          {
+            $group: {
+              _id: null,
+              total: { $sum: "$amount" }
+            }
+          }
+        ])
+      : [];
+    const prevTotal =
+      previousMonth === null ? null : prevMonthExpenses[0]?.total || 0;
 
     // Calculate percentage change month-over-month
-    const expenseChangePercentage = prevTotal === 0 
-      ? (currentTotal === 0 ? 0 : 100)
-      : Math.round(((currentTotal - prevTotal) / prevTotal) * 1000) / 10;
-
-    // Get last 3 months expenses for average calculation
-    const threeMonthsExpenses = await Expense.aggregate([
-      {
-        $match: {
-          familyId: new mongoose.Types.ObjectId(familyId),
-          date: { $gte: threeMonthsStart, $lte: endDate }
-        }
-      },
-      {
-        $group: {
-          _id: { year: { $year: "$date" }, month: { $month: "$date" } },
-          total: { $sum: "$amount" }
-        }
-      },
-      { $sort: { "_id.year": 1, "_id.month": 1 } }
-    ]);
-
-    const threeMonthsTotals = threeMonthsExpenses.map(item => item.total);
-    const averageMonthlyExpense = threeMonthsTotals.length > 0 
-      ? Math.round((threeMonthsTotals.reduce((a, b) => a + b, 0) / threeMonthsTotals.length) * 100) / 100
-      : 0;
-
-    // Get previous 3-month average (6 months back to 3 months back)
-    const sixMonthsAgoDate = new Date(Date.UTC(year, month - 6, 1));
-    const sixMonthsStart = new Date(Date.UTC(sixMonthsAgoDate.getUTCFullYear(), sixMonthsAgoDate.getUTCMonth(), 1));
-    const threeMonthsBeforeStart = new Date(Date.UTC(prevMonthDate.getUTCFullYear(), prevMonthDate.getUTCMonth() - 2, 1));
-
-    const prevThreeMonthsExpenses = await Expense.aggregate([
-      {
-        $match: {
-          familyId: new mongoose.Types.ObjectId(familyId),
-          date: { $gte: threeMonthsBeforeStart, $lte: prevMonthEnd }
-        }
-      },
-      {
-        $group: {
-          _id: { year: { $year: "$date" }, month: { $month: "$date" } },
-          total: { $sum: "$amount" }
-        }
-      },
-      { $sort: { "_id.year": 1, "_id.month": 1 } }
-    ]);
-
-    const prevThreeMonthsTotals = prevThreeMonthsExpenses.map(item => item.total);
-    const prevThreeMonthsAverage = prevThreeMonthsTotals.length > 0 
-      ? prevThreeMonthsTotals.reduce((a, b) => a + b, 0) / prevThreeMonthsTotals.length
-      : 0;
-
-    const averageChangePercentage = prevThreeMonthsAverage === 0 
-      ? (averageMonthlyExpense === 0 ? 0 : 100)
-      : Math.round(((averageMonthlyExpense - prevThreeMonthsAverage) / prevThreeMonthsAverage) * 1000) / 10;
+    const expenseChangePercentage =
+      prevTotal === null
+        ? null
+        : prevTotal === 0
+          ? currentTotal === 0
+            ? 0
+            : 100
+          : Math.round(((currentTotal - prevTotal) / prevTotal) * 1000) / 10;
 
     // Get highest expense
     const highestExpenseDoc = await Expense.findOne({
-      familyId: new mongoose.Types.ObjectId(familyId),
-      date: { $gte: startDate, $lte: endDate }
+      familyId: familyMatch,
+      date: { $gte: startDate, $lt: endDate }
     }).sort({ amount: -1 }).lean();
 
     const highestExpense = highestExpenseDoc ? {
@@ -383,18 +361,20 @@ exports.getExpenseDashboard = async (req, res) => {
     };
 
     // Get all 12 months for the selected year
-    const yearStartDate = new Date(Date.UTC(year, 0, 1));
-    const yearEndDate = new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999));
+    const yearStartDate = getMonthStartUtc(`${year}-01`);
+    const yearEndExclusive = getMonthEndExclusiveUtc(`${year}-12`);
     const yearExpenses = await Expense.aggregate([
       {
         $match: {
-          familyId: new mongoose.Types.ObjectId(familyId),
-          date: { $gte: yearStartDate, $lte: yearEndDate }
+          familyId: familyMatch,
+          date: { $gte: yearStartDate, $lt: yearEndExclusive }
         }
       },
       {
         $group: {
-          _id: { month: { $month: "$date" } },
+          _id: {
+            month: { $month: { date: "$date", timezone: "Asia/Kolkata" } }
+          },
           total: { $sum: "$amount" },
           count: { $sum: 1 }
         }
@@ -423,8 +403,8 @@ exports.getExpenseDashboard = async (req, res) => {
     const categoryBreakdown = await Expense.aggregate([
       {
         $match: {
-          familyId: new mongoose.Types.ObjectId(familyId),
-          date: { $gte: startDate, $lte: endDate }
+          familyId: familyMatch,
+          date: { $gte: startDate, $lt: endDate }
         }
       },
       {
@@ -448,8 +428,10 @@ exports.getExpenseDashboard = async (req, res) => {
         summary: {
           totalExpenses: currentTotal,
           expenseChangePercentage,
-          averageMonthlyExpense,
-          averageChangePercentage,
+          averageMonthlyExpense: null,
+          averageMonthlyExpenseStatus,
+          averageChangePercentage: null,
+          averageChangePercentageStatus,
           highestExpense,
           totalTransactions: currentCount
         },

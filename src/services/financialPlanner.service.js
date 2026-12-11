@@ -2,20 +2,12 @@ const Income = require("../models/Income");
 const Expense = require("../models/Expense");
 const Goal = require("../models/Goal");
 const Contribution = require("../models/Contribution");
+const { buildReportingPeriod } = require("../utils/businessPeriod");
 
 class FinancialPlannerService {
   async getPlannerData(monthKey) {
     try {
-      // Determine target month (use provided monthKey YYYY-MM or default to current month)
-      let now = new Date();
-      let currentYear = now.getFullYear();
-      let currentMonth = now.getMonth() + 1;
-
-      if (monthKey && /^\d{4}-\d{2}$/.test(monthKey)) {
-        const parts = monthKey.split("-").map((v) => parseInt(v, 10));
-        currentYear = parts[0];
-        currentMonth = parts[1];
-      }
+      const period = buildReportingPeriod(monthKey);
 
       // Fetch all data
       const incomes = await Income.find();
@@ -25,12 +17,12 @@ class FinancialPlannerService {
       // Filter for the target month
       const currentMonthIncomes = incomes.filter((inc) => {
         const incDate = new Date(inc.date);
-        return incDate.getFullYear() === currentYear && incDate.getMonth() + 1 === currentMonth;
+        return incDate >= period.start && incDate < period.endExclusive;
       });
 
       const currentMonthExpenses = expenses.filter((exp) => {
         const expDate = new Date(exp.date);
-        return expDate.getFullYear() === currentYear && expDate.getMonth() + 1 === currentMonth;
+        return expDate >= period.start && expDate < period.endExclusive;
       });
 
       // Calculate totals for the selected month

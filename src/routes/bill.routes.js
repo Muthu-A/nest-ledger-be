@@ -1,6 +1,8 @@
 const express = require("express");
 const router = express.Router();
 const auth = require("../middlewares/auth.middleware");
+const billPeriodMiddleware =
+  require("../middlewares/billPeriod.middleware").billPeriodMiddleware;
 const {
   getBills,
   getBillById,
@@ -16,8 +18,8 @@ const {
 } = require("../controllers/bill.controller");
 
 router.get("/dashboard", auth, getBillDashboard);
-router.get("/calendar", auth, getBillCalendar);
-router.get("/summary", auth, getBillSummary);
+router.get("/calendar", auth, billPeriodMiddleware, getBillCalendar);
+router.get("/summary", auth, billPeriodMiddleware, getBillSummary);
 router.get("/:id", auth, getBillById);
 router.get("/", auth, getBills);
 router.post("/", auth, createBill);

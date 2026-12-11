@@ -1,6 +1,5 @@
 const Budget = require("../models/Budget");
 const { copyPreviousMonthBudgets } = require("../services/budgetCarryForward.service");
-const { getCurrentMonth } = require("../utils/dateUtils");
 const Expense = require("../models/Expense");
 const Income = require("../models/Income");
 const socketService = require("../services/socketService");
@@ -10,6 +9,11 @@ const {
   getExpenseCategoriesForBudget,
   normalizeCategoryName
 } = require("../utils/budgetCategories");
+const {
+  getMonthEndExclusiveUtc,
+  getMonthStartUtc,
+  parseReportingMonth
+} = require("../utils/businessPeriod");
 
 // Create Budget
 exports.createBudget = async (req, res) => {
@@ -180,7 +184,7 @@ exports.getBudgetList = async (req, res) => {
     let budgets = await Budget.find({ month, familyId: req.user.familyId });
 
     // If requesting current month and no budgets exist, attempt to copy from previous month
-    if (month === getCurrentMonth() && (!budgets || budgets.length === 0)) {
+    if (month === parseReportingMonth(null) && (!budgets || budgets.length === 0)) {
       try {
         await copyPreviousMonthBudgets();
         budgets = await Budget.find({ month, familyId: req.user.familyId });
@@ -190,15 +194,13 @@ exports.getBudgetList = async (req, res) => {
     }
 
     // Parse month to get year and month number
-    const [year, monthNum] = month.split("-");
+    const startDate = getMonthStartUtc(month);
+    const endExclusive = getMonthEndExclusiveUtc(month);
 
     // Get expenses for this month (filter by familyId)
-    const expenses = await Expense.find({ familyId: req.user.familyId });
-    const monthExpenses = expenses.filter((exp) => {
-      const expDate = new Date(exp.date);
-      const expYear = expDate.getFullYear();
-      const expMonth = String(expDate.getMonth() + 1).padStart(2, "0");
-      return expYear === parseInt(year) && expMonth === monthNum;
+    const monthExpenses = await Expense.find({
+      familyId: req.user.familyId,
+      date: { $gte: startDate, $lt: endExclusive }
     });
 
     // Create map of expenses by category with flexible matching
@@ -268,28 +270,22 @@ exports.getBudgetSummary = async (req, res) => {
       });
     }
 
-    // Parse month
-    const [year, monthNum] = month.split("-");
+    const startDate = getMonthStartUtc(month);
+    const endExclusive = getMonthEndExclusiveUtc(month);
 
     // Get all budgets for this month (filter by familyId)
     const budgets = await Budget.find({ month, familyId: req.user.familyId });
 
     // Get all incomes for this month (filter by familyId)
-    const incomes = await Income.find({ familyId: req.user.familyId });
-    const monthIncomes = incomes.filter((inc) => {
-      const incDate = new Date(inc.date);
-      const incYear = incDate.getFullYear();
-      const incMonth = String(incDate.getMonth() + 1).padStart(2, "0");
-      return incYear === parseInt(year) && incMonth === monthNum;
+    const monthIncomes = await Income.find({
+      familyId: req.user.familyId,
+      date: { $gte: startDate, $lt: endExclusive }
     });
 
     // Get all expenses for this month (filter by familyId)
-    const expenses = await Expense.find({ familyId: req.user.familyId });
-    const monthExpenses = expenses.filter((exp) => {
-      const expDate = new Date(exp.date);
-      const expYear = expDate.getFullYear();
-      const expMonth = String(expDate.getMonth() + 1).padStart(2, "0");
-      return expYear === parseInt(year) && expMonth === monthNum;
+    const monthExpenses = await Expense.find({
+      familyId: req.user.familyId,
+      date: { $gte: startDate, $lt: endExclusive }
     });
 
     // Calculate totals

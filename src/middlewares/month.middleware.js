@@ -1,45 +1,78 @@
-// Parses `req.query.month` (YYYY-MM) into startDate/endDate and attaches to req.monthRange
-module.exports = (req, res, next) => {
+"use strict";
+
+const {
+  buildReportingPeriod,
+  parseReportingMonth
+} = require("../utils/businessPeriod");
+const PeriodValidationError = require("../errors/PeriodValidationError");
+
+function sendPeriodError(res, error) {
+  return res.status(400).json({
+    success: false,
+    code: error.code,
+    message: error.message
+  });
+}
+
+function toMonthRange(period) {
+  const [year, month] = period.month.split("-").map(Number);
+  return {
+    year,
+    month,
+    monthKey: period.month,
+    startDate: period.start,
+    endDate: period.endExclusive
+  };
+}
+
+function monthCompatibilityMiddleware(req, res, next) {
   try {
-    const monthParam = req.query.month;
-
-    const now = new Date();
-    let year, month;
-
-    if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
-      [year, month] = monthParam.split("-").map((v) => parseInt(v, 10));
-    } else if (!monthParam) {
-      year = now.getFullYear();
-      month = now.getMonth() + 1;
-      // set default month query so controllers that expect `month` still work
-      req.query.month = `${year}-${String(month).padStart(2, "0")}`;
-    } else {
-      return res.status(400).json({ success: false, message: "Invalid month format. Use YYYY-MM" });
+    const month = req.query?.month;
+    if (month === undefined || month === null) {
+      return next();
     }
 
-    // Build start and end dates for the month (UTC-safe)
-    const startDate = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
-    const endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
-
-    req.monthRange = {
-      year,
-      month,
-      monthKey: `${year}-${String(month).padStart(2, "0")}`,
-      startDate,
-      endDate
-    };
-
-    // For report endpoints that accept startDate/endDate, provide them when month is used
-    if (req.query.month) {
-      // Only overwrite if client didn't already pass explicit startDate/endDate
-      if (!req.query.startDate && !req.query.endDate) {
-        req.query.startDate = startDate.toISOString();
-        req.query.endDate = endDate.toISOString();
-      }
+    req.monthRange = toMonthRange(buildReportingPeriod(month));
+    return next();
+  } catch (error) {
+    if (error instanceof PeriodValidationError) {
+      return sendPeriodError(res, error);
     }
-
-    next();
-  } catch (err) {
-    next(err);
+    return next(error);
   }
-};
+}
+
+function expenseDashboardPeriodMiddleware(req, res, next) {
+  try {
+    const month = parseReportingMonth(req.query?.month);
+    req.monthRange = toMonthRange(buildReportingPeriod(month));
+    return next();
+  } catch (error) {
+    if (error instanceof PeriodValidationError) {
+      return sendPeriodError(res, error);
+    }
+    return next(error);
+  }
+}
+
+function rejectExplicitDateRange(req, res, next) {
+  if (
+    Object.prototype.hasOwnProperty.call(req.query || {}, "startDate") ||
+    Object.prototype.hasOwnProperty.call(req.query || {}, "endDate")
+  ) {
+    return sendPeriodError(
+      res,
+      new PeriodValidationError(
+        "INVALID_PERIOD",
+        "Explicit startDate and endDate are not supported for this route."
+      )
+    );
+  }
+  return next();
+}
+
+module.exports = monthCompatibilityMiddleware;
+module.exports.monthCompatibilityMiddleware = monthCompatibilityMiddleware;
+module.exports.expenseDashboardPeriodMiddleware =
+  expenseDashboardPeriodMiddleware;
+module.exports.rejectExplicitDateRange = rejectExplicitDateRange;

@@ -6,6 +6,11 @@ const socketService = require("../services/socketService");
 const { makeActivityMessage } = require("../socket/socketEvents");
 const { filterAllowedFields, getFamilyIdAndVerifyOwnership } = require("../utils/validation");
 const { FundingLedgerRepository, ENTRY_TYPES } = require("../services/fundingLedger.service");
+const {
+  getMonthEndExclusiveUtc,
+  getMonthStartUtc,
+  parseReportingMonth
+} = require("../utils/businessPeriod");
 
 async function invalidateIncomeFundingCredit(income, familyId, actorUserId) {
   if (!income || !familyId || !income._id) return;
@@ -75,7 +80,7 @@ exports.getIncomes = async (req, res) => {
     const familyObjectId = new mongoose.Types.ObjectId(familyId);
     const match = { familyId: familyObjectId };
     if (monthRange && monthRange.startDate && monthRange.endDate) {
-      match.date = { $gte: monthRange.startDate, $lte: monthRange.endDate };
+      match.date = { $gte: monthRange.startDate, $lt: monthRange.endDate };
     }
     const incomes = await Income.find(match).sort({ date: -1 }).populate("createdBy", "name").lean();
 
@@ -85,7 +90,7 @@ exports.getIncomes = async (req, res) => {
 
     const expenseMatch = { familyId: familyObjectId };
     if (monthRange && monthRange.startDate && monthRange.endDate) {
-      expenseMatch.date = { $gte: monthRange.startDate, $lte: monthRange.endDate };
+      expenseMatch.date = { $gte: monthRange.startDate, $lt: monthRange.endDate };
     }
 
     const currentMonthExpenseAgg = await Expense.aggregate([
@@ -97,18 +102,28 @@ exports.getIncomes = async (req, res) => {
     const currentMonthSavings = Math.round((totalIncome - currentMonthExpense) * 100) / 100;
 
     // For yearly/monthly based stats, use current year (or monthRange.year if present)
-    const yearForStats = monthRange && monthRange.year ? monthRange.year : new Date().getFullYear();
-    const startOfYear = new Date(Date.UTC(yearForStats, 0, 1, 0, 0, 0, 0));
-    const endOfYear = new Date(Date.UTC(yearForStats, 11, 31, 23, 59, 59, 999));
+    const statsMonth = monthRange
+      ? monthRange.monthKey
+      : parseReportingMonth(null);
+    const yearForStats = Number(statsMonth.slice(0, 4));
+    const startOfYear = getMonthStartUtc(`${yearForStats}-01`);
+    const endOfYear = getMonthEndExclusiveUtc(`${yearForStats}-12`);
 
     const monthlyAgg = await Income.aggregate([
       {
         $match: {
           familyId: familyObjectId,
-          date: { $gte: startOfYear, $lte: endOfYear }
+          date: { $gte: startOfYear, $lt: endOfYear }
         }
       },
-      { $group: { _id: { month: { $month: "$date" } }, total: { $sum: "$amount" } } },
+      {
+        $group: {
+          _id: {
+            month: { $month: { date: "$date", timezone: "Asia/Kolkata" } }
+          },
+          total: { $sum: "$amount" }
+        }
+      },
       { $project: { _id: 0, month: "$_id.month", total: 1 } }
     ]);
 

@@ -12,6 +12,9 @@ const { OllamaProvider } = require("./ollamaProvider");
 const FinancialInsightsPromptBuilder = require("./financialInsightsPromptBuilder");
 const FinancialCalculationService = require("./financialCalculation.service");
 const { validateResponse } = require("./financialInsightsValidator");
+const {
+  buildReportingPeriod
+} = require("../../utils/businessPeriod");
 
 const isDebug = process.env.NODE_ENV !== "production";
 const approximateTokenCount = (text) => Math.max(0, Math.ceil((text || "").length / 4));
@@ -23,14 +26,23 @@ class FinancialInsightsService {
     this.calculationService = new FinancialCalculationService();
   }
 
-  async getFinancialInsights(familyId, userId = null, month = null) {
+  async getFinancialInsights(familyId, userId = null, selectedPeriod = null) {
     const safeFamilyId = familyId && mongoose.Types.ObjectId.isValid(String(familyId)) ? String(familyId) : null;
-    const now = month ? new Date(month) : new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-    const yearStart = new Date(now.getFullYear(), 0, 1);
-    const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const prevMonthEnd = new Date(now.getFullYear(), now.getMonth(), 1);
+    const period =
+      selectedPeriod &&
+      typeof selectedPeriod === "object" &&
+      selectedPeriod.start instanceof Date &&
+      selectedPeriod.endExclusive instanceof Date
+        ? selectedPeriod
+        : buildReportingPeriod(
+            typeof selectedPeriod === "string" ? selectedPeriod : null
+          );
+    const now = new Date();
+    const monthStart = period.start;
+    const monthEnd = period.endExclusive;
+    const yearStart = period.yearToDateStart;
+    const yearEndExclusive = period.endExclusive;
+    const previousPeriod = period.previousPeriod;
 
     let currentMonthIncome = [];
     let previousMonthIncome = [];
@@ -47,16 +59,39 @@ class FinancialInsightsService {
 
     if (safeFamilyId) {
       const familyPromise = Family.findById(safeFamilyId).lean();
-      const wealthPromise = wealthService.getWealthSummary(safeFamilyId, now);
+      const wealthPromise = wealthService.getWealthSummary(
+        safeFamilyId,
+        now,
+        period.month
+      );
       const liabilitiesPromise = Loan.find({ familyId: safeFamilyId }).lean();
       const baseQuery = { familyId: safeFamilyId };
 
+      const previousMonthIncomePromise = previousPeriod
+        ? Income.find({
+            ...baseQuery,
+            date: {
+              $gte: previousPeriod.start,
+              $lt: previousPeriod.endExclusive
+            }
+          }).lean()
+        : Promise.resolve([]);
+      const previousMonthExpensePromise = previousPeriod
+        ? Expense.find({
+            ...baseQuery,
+            date: {
+              $gte: previousPeriod.start,
+              $lt: previousPeriod.endExclusive
+            }
+          }).lean()
+        : Promise.resolve([]);
+
       [currentMonthIncome, previousMonthIncome, yearlyIncomeData, expenseData, previousMonthExpenseData, budgetData, goalData, investmentData, billData, family, wealthData, liabilitiesData] = await Promise.all([
         Income.find({ ...baseQuery, date: { $gte: monthStart, $lt: monthEnd } }).lean(),
-        Income.find({ ...baseQuery, date: { $gte: prevMonthStart, $lt: prevMonthEnd } }).lean(),
-        Income.find({ ...baseQuery, date: { $gte: yearStart, $lt: monthEnd } }).lean(),
+        previousMonthIncomePromise,
+        Income.find({ ...baseQuery, date: { $gte: yearStart, $lt: yearEndExclusive } }).lean(),
         Expense.find({ ...baseQuery, date: { $gte: monthStart, $lt: monthEnd } }).lean(),
-        Expense.find({ ...baseQuery, date: { $gte: prevMonthStart, $lt: prevMonthEnd } }).lean(),
+        previousMonthExpensePromise,
         Budget.find(baseQuery).lean(),
         Goal.find({ ...baseQuery, status: { $ne: "ARCHIVED" } }).lean(),
         Investment.find({ ...baseQuery, isDeleted: false }).lean(),
