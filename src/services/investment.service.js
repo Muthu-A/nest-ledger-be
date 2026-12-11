@@ -6,16 +6,140 @@ const goldPriceService = require("../services/goldPrice.service");
 const rdCalculationService = require("./rdCalculation.service");
 const investmentCalculationsService = require("./investmentCalculations.service");
 const postOfficeCalculationService = require("./postOfficeCalculation.service");
+const { isInvestmentFundingEnabled, validateInvestmentFunding, applyFundingConsumption } = require('./investmentFunding.service');
+const { FundingLedgerRepository } = require('./fundingLedger.service');
+const { InMemoryFundingOperationRepository, OPERATION_STATES, fingerprintPayload } = require('./fundingOperation.service');
 
 class InvestmentService {
+  constructor() {
+    this.fundingOperationRepository = new InMemoryFundingOperationRepository();
+  }
+
   /**
    * Create a new investment
    */
+  async _resolveFundingDecision(payload, fundingConfig = null) {
+    if (!isInvestmentFundingEnabled() || !payload || !payload.familyId || payload.amountInvested === undefined || payload.amountInvested === null) {
+      return null;
+    }
+
+    const idempotencyKey = fundingConfig && fundingConfig.idempotencyKey ? fundingConfig.idempotencyKey : payload.idempotencyKey || null;
+    let operation = null;
+    if (idempotencyKey) {
+      operation = await this._checkFundingIdempotency({
+        familyId: payload.familyId,
+        amountInvested: payload.amountInvested,
+        idempotencyKey,
+        operationType: payload.operationType || 'create',
+        payload
+      });
+    }
+
+    const decision = await validateInvestmentFunding({
+      familyId: payload.familyId,
+      amountInvested: payload.amountInvested,
+      snapshot: fundingConfig && fundingConfig.snapshot ? fundingConfig.snapshot : null,
+      snapshotProvider: fundingConfig && fundingConfig.snapshotProvider ? fundingConfig.snapshotProvider : null,
+      requesterUserId: payload.userId || null,
+      familyMembership: fundingConfig && fundingConfig.familyMembership ? fundingConfig.familyMembership : { role: 'owner' },
+      preview: fundingConfig && fundingConfig.preview ? fundingConfig.preview : null,
+      currentMonth: fundingConfig && fundingConfig.currentMonth ? fundingConfig.currentMonth : undefined,
+      idempotencyKey,
+      historicalConfirmation: fundingConfig && fundingConfig.historicalConfirmation === true
+    });
+
+    if (decision && decision.status === 'REJECTED') {
+      const message = decision.reason || 'Investment funding rejected';
+      const error = new Error(message);
+      error.code = 'FUNDING_REJECTED';
+      throw error;
+    }
+
+    decision.operation = operation;
+    return decision;
+  }
+
+  async _recordFundingConsumption({ payload, fundingConfig, investment, fundingDecision, operation }) {
+    if (!isInvestmentFundingEnabled() || !fundingDecision || !fundingDecision.approved || !fundingDecision.allocation || !fundingDecision.allocation.length) {
+      return null;
+    }
+
+    const ledgerRepository = new FundingLedgerRepository();
+    const ledgerApplication = await applyFundingConsumption({
+      familyId: payload.familyId,
+      investmentId: String(investment._id || investment.id),
+      investmentReference: String(investment._id || investment.id),
+      amountInvested: payload.amountInvested,
+      allocation: fundingDecision.allocation,
+      preview: fundingDecision.preview,
+      snapshot: fundingConfig && fundingConfig.snapshot ? fundingConfig.snapshot : null,
+      snapshotProvider: fundingConfig && fundingConfig.snapshotProvider ? fundingConfig.snapshotProvider : null,
+      familyMembership: fundingConfig && fundingConfig.familyMembership ? fundingConfig.familyMembership : { role: 'owner' },
+      currentMonth: fundingConfig && fundingConfig.currentMonth ? fundingConfig.currentMonth : undefined,
+      idempotencyKey: fundingConfig && fundingConfig.idempotencyKey ? fundingConfig.idempotencyKey : payload.idempotencyKey || null,
+      ledgerRepository,
+      requesterUserId: payload.userId || null,
+      historicalConfirmation: fundingConfig && fundingConfig.historicalConfirmation === true,
+      createdAt: new Date()
+    });
+
+    if (!ledgerApplication || !ledgerApplication.ledgerEntries || ledgerApplication.ledgerEntries.length === 0) {
+      throw new Error('Funding consumption could not be recorded for investment');
+    }
+
+    if (operation) {
+      this.fundingOperationRepository.markCompleted(operation, ledgerApplication.ledgerEntries);
+    }
+
+    return ledgerApplication;
+  }
+
+  async _checkFundingIdempotency({ familyId, amountInvested, idempotencyKey, operationType = 'create', payload = null }) {
+    if (!isInvestmentFundingEnabled() || !familyId || !idempotencyKey) {
+      return null;
+    }
+
+    const requestedAmountPaise = Math.round(Number(amountInvested || 0) * 100);
+    const operationPayload = { ...(payload || {}), familyId, amountInvested, operationType };
+    const payloadFingerprint = fingerprintPayload(operationPayload);
+    const operation = this.fundingOperationRepository.createPending({
+      familyId,
+      idempotencyKey,
+      operationType,
+      requestedAmountPaise,
+      payloadFingerprint
+    });
+
+    if (operation && operation.state === OPERATION_STATES.COMPLETED) {
+      const error = new Error('Funding request has already been processed for this idempotency key');
+      error.code = 'FUNDING_IDEMPOTENCY_REJECTED';
+      throw error;
+    }
+
+    const ledgerRepository = new FundingLedgerRepository();
+    const existing = await ledgerRepository.findByIdempotencyKey({ familyId, idempotencyKey });
+    if (existing) {
+      const existingAmountPaise = Number(existing.amountPaise || 0);
+      const isSameRequest = existingAmountPaise === requestedAmountPaise;
+      const error = new Error(isSameRequest
+        ? 'Funding request has already been processed for this idempotency key'
+        : 'Idempotency key is already used for a different funding request');
+      error.code = 'FUNDING_IDEMPOTENCY_REJECTED';
+      throw error;
+    }
+
+    return operation;
+  }
+
   async createInvestment(payload) {
-    try {
+    const executeCreate = async () => {
+      try {
       // Extract and remove isAutoMark flag from payload (not a persisted field on Investment schema)
       const isAutoMark = payload && payload.isAutoMark ? Boolean(payload.isAutoMark) : false;
       if (payload) delete payload.isAutoMark;
+
+      const fundingConfig = payload && payload.fundingConfig ? payload.fundingConfig : null;
+      if (payload) delete payload.fundingConfig;
 
       // Defensive sanitization: prevent client-provided IDs or immutable timestamps from creating/updating documents
       // This ensures POST /api/investments always creates a new document and cannot overwrite an existing one
@@ -28,8 +152,61 @@ class InvestmentService {
         // Do NOT remove familyId/userId here — the controller sets these server-side and they are required by the schema.
       }
 
+      const fundingDecision = await this._resolveFundingDecision(payload, fundingConfig);
+      const operation = fundingDecision && fundingDecision.operation ? fundingDecision.operation : null;
+      let reservations = null;
+      if (isInvestmentFundingEnabled() && fundingDecision && fundingDecision.approved && fundingDecision.allocation) {
+        const availableBySource = {};
+        const sources = (fundingConfig && fundingConfig.snapshot && Array.isArray(fundingConfig.snapshot.sources))
+          ? fundingConfig.snapshot.sources
+          : (fundingDecision.preview && Array.isArray(fundingDecision.preview.sources) ? fundingDecision.preview.sources : []);
+        for (const source of sources) {
+          availableBySource[String(source.sourceId)] = Number(
+            source.remainingEligiblePaise != null
+              ? source.remainingEligiblePaise
+              : Math.max(0, Number(source.amountPaise || 0) - Number(source.consumedPaise || 0))
+          );
+        }
+        reservations = this.fundingOperationRepository.reserveSources(
+          payload.familyId,
+          fundingDecision.allocation,
+          availableBySource
+        );
+      }
       const investment = new Investment(payload);
-      await investment.save();
+
+      try {
+        await investment.save();
+        if (operation) {
+          this.fundingOperationRepository.markInvestmentCreated(operation, investment._id || investment.id);
+        }
+
+        if (isInvestmentFundingEnabled() && fundingDecision && fundingDecision.approved && fundingDecision.allocation && fundingDecision.allocation.length) {
+          await this._recordFundingConsumption({
+            payload,
+            fundingConfig,
+            investment,
+            fundingDecision,
+            operation
+          });
+        } else if (operation) {
+          this.fundingOperationRepository.markCompleted(operation, []);
+        }
+      } catch (error) {
+        if (reservations && fundingDecision && fundingDecision.allocation) {
+          this.fundingOperationRepository.releaseSources(payload.familyId, fundingDecision.allocation);
+        }
+        if (operation) {
+          this.fundingOperationRepository.markFailed(operation, error);
+          error.fundingOperation = {
+            key: operation.key,
+            state: OPERATION_STATES.FAILED,
+            investmentId: operation.investmentId,
+            recoverable: true
+          };
+        }
+        throw error;
+      }
 
       // If auto-mark requested and frequency is not OneTime, create a history entry marking as paid
       try {
@@ -88,10 +265,33 @@ class InvestmentService {
         console.error("Auto-mark handling error:", err.message);
       }
 
-      return investment.populate(["familyId", "userId"]);
-    } catch (error) {
-      throw new Error(`Failed to create investment: ${error.message}`);
+        return investment.populate(["familyId", "userId"]);
+      } catch (error) {
+        const wrapped = new Error(`Failed to create investment: ${error.message}`);
+        if (error.fundingOperation) wrapped.fundingOperation = error.fundingOperation;
+        if (error.code) wrapped.code = error.code;
+        throw wrapped;
+      }
+    };
+
+    if (!isInvestmentFundingEnabled() || !payload || !payload.familyId) {
+      return executeCreate();
     }
+
+    const fundingConfig = payload && payload.fundingConfig ? payload.fundingConfig : null;
+    const idempotencyKey = fundingConfig && fundingConfig.idempotencyKey
+      ? fundingConfig.idempotencyKey
+      : payload.idempotencyKey || null;
+
+    if (!idempotencyKey) {
+      return executeCreate();
+    }
+
+    return this.fundingOperationRepository.withFamilyLock(
+      payload.familyId,
+      idempotencyKey,
+      executeCreate
+    );
   }
 
   _normalizeDate(date) {
@@ -186,23 +386,43 @@ class InvestmentService {
     const today = dayjs().startOf("day");
     let next = baseDate;
 
-    const frequencyUnits = {
-      Daily: { amount: 1, unit: "day" },
-      Weekly: { amount: 1, unit: "week" },
-      Monthly: { amount: 1, unit: "month" },
-      Quarterly: { amount: 3, unit: "month" },
-      HalfYearly: { amount: 6, unit: "month" },
-      Yearly: { amount: 1, unit: "year" }
+    const monthAmounts = {
+      Monthly: 1,
+      Quarterly: 3,
+      HalfYearly: 6
     };
 
-    const rule = frequencyUnits[investment.frequency];
-    if (!rule) return null;
+    if (monthAmounts[investment.frequency]) {
+      const storedDay = Number(investment.reminderDayOfMonth);
+      const originalDay = storedDay >= 1 && storedDay <= 31
+        ? storedDay
+        : Number(baseDate.date());
+      let monthsFromBase = 0;
 
-    while (!next.isAfter(today)) {
-      next = next.add(rule.amount, rule.unit);
+      while (true) {
+        monthsFromBase += monthAmounts[investment.frequency];
+        const target = this._addMonthsWithDay(baseDate.toDate(), monthsFromBase, originalDay);
+        next = dayjs(target).startOf("day");
+        if (next.isAfter(today)) return next;
+      }
     }
 
-    return next;
+    if (investment.frequency === "Daily") {
+      while (!next.isAfter(today)) next = next.add(1, "day");
+      return next;
+    }
+
+    if (investment.frequency === "Weekly") {
+      while (!next.isAfter(today)) next = next.add(1, "week");
+      return next;
+    }
+
+    if (investment.frequency === "Yearly") {
+      while (!next.isAfter(today)) next = next.add(1, "year");
+      return next;
+    }
+
+    return null;
   }
 
   _isReminderDue(investment) {
@@ -354,10 +574,12 @@ class InvestmentService {
       const categoryMap = new Map();
       investmentsWithNextReminder.forEach((inv) => {
         const categoryKey = inv.category || "Others";
-        // For Post Office, group by scheme as well so each scheme appears as a separate item in lists
         const isPostOffice = String(categoryKey).toLowerCase() === "postoffice";
         const schemeKey = isPostOffice ? (inv.scheme || "UNKNOWN") : null;
-        const groupKey = isPostOffice ? `${categoryKey}::${schemeKey}` : categoryKey;
+        const parentKey = inv.recurringParentId ? String(inv.recurringParentId) : String(inv._id);
+        const groupKey = isPostOffice
+          ? `${categoryKey}::${schemeKey}`
+          : (inv.category === "Gold" ? `Gold::${parentKey}` : categoryKey);
         let group = categoryMap.get(groupKey);
         if (!group) {
           const displayName = isPostOffice ? schemeKey : categoryKey;
@@ -403,13 +625,45 @@ class InvestmentService {
             totalContributed: inv.totalContributed != null ? Number(inv.totalContributed) : null,
             contributions: Array.isArray(inv.contributions) ? inv.contributions : (inv.contributions ? inv.contributions : []),
             currency: inv.currency || "INR",
-            rateSnapshot: inv.rateSnapshot || null
+            rateSnapshot: inv.rateSnapshot || null,
+            recurringPeriodMonths: inv.recurringPeriodMonths || null,
+            recurringEntryCount: inv.recurringEntryCount || null,
+            recurringMonthsPaid: 0,
+            recurringEndDate: inv.recurringEndDate || null,
+            recurringNextEntryDate: inv.nextPurchaseDate || null,
+            recurringPaidCycleKeys: [],
+            paidMonths: 0,
+            remainingMonths: inv.recurringEntryCount != null ? Number(inv.recurringEntryCount) : null,
+            endingDate: inv.recurringEndDate || null
           };
           categoryMap.set(groupKey, group);
         }
 
         // Only include top-level investments (exclude contribution/history items) when aggregating totals
         const isChildContribution = !!inv.recurringParentId;
+        if (inv.category === "Gold") {
+          if (!isChildContribution) {
+            group.recurringMonthsPaid = 1;
+            group.paidMonths = 1;
+            group.recurringPeriodMonths = inv.recurringPeriodMonths != null ? Number(inv.recurringPeriodMonths) : group.recurringPeriodMonths;
+            group.recurringEntryCount = inv.recurringEntryCount != null ? Number(inv.recurringEntryCount) : group.recurringEntryCount;
+            group.remainingMonths = group.recurringEntryCount != null
+              ? Math.max(0, Number(group.recurringEntryCount) - 1)
+              : group.remainingMonths;
+            group.recurringEndDate = inv.recurringEndDate || group.recurringEndDate;
+            group.endingDate = group.recurringEndDate || null;
+            group.recurringNextEntryDate = inv.nextPurchaseDate || group.recurringNextEntryDate;
+          } else {
+            if (inv.recurringCycleKey) {
+              group.recurringPaidCycleKeys = Array.isArray(group.recurringPaidCycleKeys)
+                ? group.recurringPaidCycleKeys
+                : [];
+              if (!group.recurringPaidCycleKeys.includes(String(inv.recurringCycleKey))) {
+                group.recurringPaidCycleKeys.push(String(inv.recurringCycleKey));
+              }
+            }
+          }
+        }
         if (!isChildContribution) {
           if (String(inv.category || "").toLowerCase() === "rd" || inv.rd) {
             const snapshot = this.getRDPortfolioSnapshot(inv);
@@ -508,6 +762,29 @@ class InvestmentService {
         const active = activeMap.has(rest.category) ? activeMap.get(rest.category) : true;
         // Ensure final goldWeightGrams uses aggregated sum when available, otherwise fall back to representative snapshot
         const finalGoldWeight = (rest.goldWeightGrams && Number(rest.goldWeightGrams) > 0) ? Number(rest.goldWeightGrams) : (rest.gold?.actualWeightGrams != null ? Number(rest.gold.actualWeightGrams) : (rest.gold?.weightGrams != null ? Number(rest.gold.weightGrams) : null));
+        let paidMonths = rest.recurringMonthsPaid;
+        if (rest.category === "Gold") {
+          paidMonths = 1 + (Array.isArray(rest.recurringPaidCycleKeys) ? rest.recurringPaidCycleKeys.length : 0);
+          const remainingMonths = rest.recurringEntryCount != null
+            ? Math.max(0, Number(rest.recurringEntryCount) - paidMonths)
+            : rest.remainingMonths;
+          rest.paidMonths = paidMonths;
+          rest.recurringMonthsPaid = paidMonths;
+          rest.remainingMonths = remainingMonths;
+          rest.endingDate = rest.recurringEndDate || null;
+          rest.nextRemainderDate = rest.recurringNextEntryDate || null;
+          if (!rest.recurringEndDate && rest.recurringEntryCount != null && rest.purchaseDate) {
+            const base = new Date(rest.purchaseDate);
+            const months = Math.max(0, Number(rest.recurringEntryCount) - paidMonths);
+            const target = new Date(base.getFullYear(), base.getMonth() + months, 1);
+            const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+            target.setDate(Math.min(base.getDate(), lastDay));
+            rest.endingDate = target;
+          }
+          rest.remainderDate = rest.endingDate || null;
+          rest.remainingEndDate = rest.endingDate || null;
+        }
+        delete rest.recurringPaidCycleKeys;
         return {
           ...rest,
           goldWeightGrams: finalGoldWeight,
@@ -707,10 +984,55 @@ class InvestmentService {
       });
 
       const categoryActiveMap = await this.getCategoryStateMap(familyId);
+      const recurringEntryCount = mapped.find((inv) => String(inv._id) === String(id))?.recurringEntryCount || null;
+      const recurringEndDate = mapped.find((inv) => String(inv._id) === String(id))?.recurringEndDate || null;
+      const paidMonths = 1 + children.length;
+      const parentInvestment = mapped.find((inv) => String(inv._id) === String(id));
+
+      const getNextRemainderDate = () => {
+        if (!parentInvestment || recurringEntryCount == null || paidMonths >= Number(recurringEntryCount)) return null;
+
+        const purchaseDate = new Date(parentInvestment.purchaseDate);
+        const reminderDay = Number(parentInvestment.reminderDayOfMonth);
+        const baseDay = reminderDay >= 1 && reminderDay <= 31
+          ? reminderDay
+          : (Number.isNaN(purchaseDate.getTime()) ? null : purchaseDate.getDate());
+        const baseDate = Number.isNaN(purchaseDate.getTime()) ? null : purchaseDate;
+        if (!baseDay || !baseDate) return null;
+        if (Number.isNaN(baseDate.getTime())) return null;
+
+        const nextMonthOffset = Math.max(1, paidMonths);
+        const target = new Date(baseDate.getFullYear(), baseDate.getMonth() + nextMonthOffset, 1);
+        const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+        target.setDate(Math.min(baseDay, lastDay));
+
+        if (recurringEndDate && target > new Date(recurringEndDate)) return null;
+        return target.toISOString();
+      };
+
+      const nextRemainderDate = getNextRemainderDate();
+
       const investmentsWithNextReminder = mapped.map((inv) => {
         try {
           const next = this._computeNextReminderDate(inv);
-          return { ...inv, nextReminderDate: next ? next.toISOString() : null, categoryActive: categoryActiveMap.has(inv.category) ? categoryActiveMap.get(inv.category) : true };
+          return {
+            ...inv,
+            nextReminderDate: next ? next.toISOString() : null,
+            categoryActive: categoryActiveMap.has(inv.category) ? categoryActiveMap.get(inv.category) : true,
+            recurringPeriodMonths: inv.recurringPeriodMonths || null,
+            recurringEntryCount: recurringEntryCount,
+            recurringMonthsPaid: inv.category === "Gold" ? paidMonths : null,
+            paidMonths: inv.category === "Gold" ? paidMonths : null,
+            remainingMonths: inv.category === "Gold" && recurringEntryCount != null
+              ? Math.max(0, Number(recurringEntryCount) - paidMonths)
+              : null,
+            recurringEndDate: recurringEndDate,
+            endingDate: recurringEndDate,
+            remainderDate: recurringEndDate,
+            remainingEndDate: recurringEndDate,
+            nextRemainderDate,
+            recurringNextEntryDate: nextRemainderDate
+          };
         } catch (err) {
           return { ...inv, nextReminderDate: null, categoryActive: categoryActiveMap.has(inv.category) ? categoryActiveMap.get(inv.category) : true };
         }
@@ -981,9 +1303,14 @@ class InvestmentService {
         if (providedCurrentValue == null) contributionPayload.currentValue = Number(amount);
       }
 
-      // Save contribution (history)
-      const contribution = new Investment(contributionPayload);
-      await contribution.save();
+      // Save contribution (history) through the shared funded-investment lifecycle.
+      const contributionFundingConfig = payload.fundingConfig || null;
+      contributionPayload.fundingConfig = contributionFundingConfig;
+      if (!contributionPayload.idempotencyKey && payload.idempotencyKey) {
+        contributionPayload.idempotencyKey = payload.idempotencyKey;
+      }
+      contributionPayload.operationType = 'contribution';
+      const contribution = await this.createInvestment(contributionPayload);
 
       // Update parent aggregates: amountInvested and gold weight if applicable
       if (String(investment.category).toUpperCase() === "RD") {
@@ -1129,6 +1456,41 @@ class InvestmentService {
 
       investment.isDeleted = true;
       await investment.save();
+
+      await Investment.updateMany(
+        { recurringParentId: investment._id, isDeleted: false },
+        { $set: { isDeleted: true, status: "CLOSED" } }
+      );
+
+      const ledgerRepository = new FundingLedgerRepository();
+      const consumptionEntries = await ledgerRepository.findByInvestmentReference({
+        familyId,
+        investmentId: String(investment._id)
+      });
+
+      for (const consumption of consumptionEntries) {
+        if (consumption.entryType === 'FUNDING_CONSUMPTION') {
+          await ledgerRepository.createEntry({
+            entryId: `investment-delete-return-${String(consumption.entryId)}-${String(investment._id)}`,
+            familyId: String(familyId),
+            entryType: 'RETURNED_CASH',
+            amountPaise: Number(consumption.amountPaise || 0),
+            sourceId: consumption.sourceId,
+            sourcePeriod: consumption.sourcePeriod,
+            verifiedSourceStartDate: consumption.verifiedSourceStartDate,
+            approvalTimestamp: new Date(),
+            approvedBy: userId,
+            relatedEntryIds: [String(consumption.entryId)],
+            invalidatesEntryId: String(consumption.entryId),
+            investmentId: String(investment._id),
+            investmentReference: String(investment._id),
+            recordedAt: new Date(),
+            idempotencyKey: `investment-delete:${String(investment._id)}:${String(consumption.entryId)}`,
+            auditNote: `Funding returned after investment deletion ${String(investment._id)}`
+          });
+        }
+      }
+
       return { message: "Investment deleted successfully" };
     } catch (error) {
       throw new Error(`Failed to delete investment: ${error.message}`);
@@ -1674,7 +2036,7 @@ class InvestmentService {
   /**
    * Duplicate investment
    */
-  async duplicateInvestment(id, familyId, userId) {
+  async duplicateInvestment(id, familyId, userId, fundingOptions = {}) {
     try {
       if (!mongoose.Types.ObjectId.isValid(id)) {
         throw new Error("Invalid investment ID");
@@ -1690,17 +2052,19 @@ class InvestmentService {
         throw new Error("Investment not found");
       }
 
-      const duplicate = new Investment({
+      const duplicatePayload = {
         ...investment.toObject(),
         _id: undefined,
         createdAt: undefined,
         updatedAt: undefined,
         investmentName: `${investment.investmentName} (Copy)`,
-        userId: new mongoose.Types.ObjectId(userId)
-      });
+        userId: new mongoose.Types.ObjectId(userId),
+        operationType: 'duplicate',
+        fundingConfig: fundingOptions && fundingOptions.fundingConfig ? fundingOptions.fundingConfig : null,
+        idempotencyKey: fundingOptions && fundingOptions.idempotencyKey ? fundingOptions.idempotencyKey : null
+      };
 
-      await duplicate.save();
-      return duplicate.populate(["familyId", "userId"]);
+      return await this.createInvestment(duplicatePayload);
     } catch (error) {
       throw new Error(`Failed to duplicate investment: ${error.message}`);
     }

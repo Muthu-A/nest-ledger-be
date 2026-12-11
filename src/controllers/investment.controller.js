@@ -7,6 +7,9 @@ const postOfficeRateService = require("../services/postOfficeRate.service");
 const postOfficeCalculationService = require("../services/postOfficeCalculation.service");
 const investmentCalculationsService = require("../services/investmentCalculations.service");
 const { calculateNextPurchaseDate } = require("../utils/recurringDate.util");
+const FamilyMember = require("../models/FamilyMember");
+const { isInvestmentFundingEnabled, validateInvestmentFunding } = require("../services/investmentFunding.service");
+const { FundingLedgerRepository, buildPersistedPreviewSnapshotProvider } = require("../services/fundingLedger.service");
 
 const CATEGORY_MAP = {
   gold: "Gold",
@@ -65,6 +68,28 @@ function normalizeFrequency(frequency) {
 
 function parseBoolean(value) {
   return value === true || value === "true" || value === "1" || value === 1 || value === "on" || value === "yes";
+}
+
+function normalizeReminderDate(value, purchaseDate) {
+  if (value === undefined || value === null || value === "") return null;
+
+  const normalizedValue = String(value).trim();
+  const dayOnly = /^([1-9]|[12]\d|3[01])$/.test(normalizedValue)
+    ? Number(normalizedValue)
+    : null;
+
+  if (dayOnly) {
+    const start = purchaseDate ? new Date(purchaseDate) : new Date();
+    if (isNaN(start.getTime())) return null;
+
+    const lastDay = new Date(start.getFullYear(), start.getMonth() + 1, 0).getDate();
+    start.setHours(0, 0, 0, 0);
+    start.setDate(Math.min(dayOnly, lastDay));
+    return start;
+  }
+
+  const date = new Date(value);
+  return isNaN(date.getTime()) ? null : date;
 }
 
 async function enrichGoldInvestmentResponse(investment) {
@@ -262,9 +287,109 @@ async function enrichFDOrRDInvestmentResponse(investment) {
 /**
  * Create a new investment
  */
+exports.previewInvestmentFunding = async (req, res) => {
+  try {
+    if (!isInvestmentFundingEnabled()) {
+      return res.json({ success: true, enabled: false, status: 'DISABLED', data: null });
+    }
+
+    const familyId = req.user && req.user.familyId;
+    const userId = req.user && (req.user._id || req.user.id);
+    if (!familyId) return res.status(400).json({ success: false, code: 'FAMILY_REQUIRED', message: 'User is not associated with a family' });
+
+    const membership = await FamilyMember.findOne({ familyId, userId });
+    if (!membership) return res.status(403).json({ success: false, code: 'NOT_FAMILY_MEMBER', message: 'Not a family member' });
+
+    const amountInvested = req.body && req.body.amountInvested;
+    if (amountInvested === undefined || amountInvested === null) {
+      return res.status(400).json({ success: false, code: 'AMOUNT_REQUIRED', message: 'amountInvested is required' });
+    }
+
+    const repository = new FundingLedgerRepository();
+    const snapshotProvider = buildPersistedPreviewSnapshotProvider({ familyId: String(familyId), repository });
+    const decision = await validateInvestmentFunding({
+      familyId: String(familyId),
+      amountInvested,
+      snapshotProvider,
+      requesterUserId: String(userId),
+      familyMembership: { role: membership.role, userId: String(userId) },
+      preview: null,
+      idempotencyKey: req.body.idempotencyKey || null
+    });
+
+    if (decision.status === 'CONFIRMATION_REQUIRED') {
+      return res.status(409).json({
+        success: false,
+        code: 'HISTORICAL_CONFIRMATION_REQUIRED',
+        message: decision.reason,
+        preview: decision.preview,
+        data: {
+          investmentAmountPaise: decision.preview.requestedAmountPaise,
+          totalAvailableEligiblePaise: decision.preview.totalEligiblePaise,
+          currentMonthAllocatedPaise: decision.preview.allocation
+            .filter((line) => String(line.sourcePeriod) === String(decision.preview.businessMonth))
+            .reduce((sum, line) => sum + Number(line.allocatedPaise || 0), 0),
+          previousPeriodAllocatedPaise: decision.preview.allocation
+            .filter((line) => String(line.sourcePeriod) !== String(decision.preview.businessMonth))
+            .reduce((sum, line) => sum + Number(line.allocatedPaise || 0), 0),
+          requiresHistoricalConfirmation: true,
+          allocation: decision.preview.allocation,
+          previewFingerprint: decision.preview.snapshotFingerprint,
+          snapshotVersion: decision.preview.snapshotVersion,
+          expiresAt: decision.preview.expiresAt
+        }
+      });
+    }
+
+    if (decision.status === 'REJECTED') {
+      const insufficient = decision.reason && /insufficient/i.test(decision.reason);
+      return res.status(insufficient ? 409 : 403).json({
+        success: false,
+        status: 'REJECTED',
+        eligibleAmountPaise: decision.preview.totalEligiblePaise,
+        errors: decision.preview.errors || [{
+          code: insufficient ? 'INSUFFICIENT_ELIGIBLE_FUNDS' : 'FUNDING_REJECTED',
+          message: decision.reason
+        }]
+      });
+    }
+
+    return res.json({
+      success: true,
+      enabled: true,
+      status: decision.status,
+      data: {
+        investmentAmountPaise: decision.preview.requestedAmountPaise,
+        totalAvailableEligiblePaise: decision.preview.totalEligiblePaise,
+        currentMonthAllocatedPaise: decision.preview.allocation
+          .filter((line) => String(line.sourcePeriod) === String(decision.preview.businessMonth))
+          .reduce((sum, line) => sum + Number(line.allocatedPaise || 0), 0),
+        previousPeriodAllocatedPaise: decision.preview.allocation
+          .filter((line) => String(line.sourcePeriod) !== String(decision.preview.businessMonth))
+          .reduce((sum, line) => sum + Number(line.allocatedPaise || 0), 0),
+        requiresHistoricalConfirmation: decision.requiresHistoricalApproval,
+        allocation: decision.preview.allocation,
+        previewFingerprint: decision.preview.snapshotFingerprint,
+        snapshotVersion: decision.preview.snapshotVersion,
+        expiresAt: decision.preview.expiresAt,
+        previewPolicy: decision.preview.previewPolicy,
+        guarantee: decision.preview.guarantee
+      }
+    });
+  } catch (error) {
+    if (/expired/i.test(error.message)) {
+      return res.status(410).json({ success: false, code: 'PREVIEW_EXPIRED', message: error.message });
+    }
+    if (/stale|changed|fingerprint|version/i.test(error.message)) {
+      return res.status(409).json({ success: false, code: 'PREVIEW_STALE', message: error.message });
+    }
+    return res.status(400).json({ success: false, code: 'FUNDING_PREVIEW_REJECTED', message: error.message });
+  }
+};
+
 exports.createInvestment = async (req, res) => {
   try {
-    const { investmentName, category, amountInvested, currentValue, platform, frequency, purchaseDate, reminderEnabled: reminderEnabledRaw, reminderDate, notes, isAutoMark } = req.body;
+    const { investmentName, category, amountInvested, currentValue, platform, frequency, purchaseDate, reminderEnabled: reminderEnabledRaw, reminderDate, notes, isAutoMark, existingInvestmentId, recurringPeriodMonths, recurringEntryCount, recurringEndDate, autopayEnabled: autopayEnabledRaw, autopayEnabledAt } = req.body;
 
     const normalizedCategory = normalizeCategory(category);
     const normalizedFrequency = normalizeFrequency(frequency);
@@ -303,7 +428,8 @@ exports.createInvestment = async (req, res) => {
       });
     }
 
-    if (reminderDate && isNaN(new Date(reminderDate).getTime())) {
+    const normalizedReminderDate = normalizeReminderDate(reminderDate, purchaseDate);
+    if (reminderDate && !normalizedReminderDate) {
       return res.status(400).json({
         message: "Invalid reminderDate format"
       });
@@ -320,10 +446,46 @@ exports.createInvestment = async (req, res) => {
       frequency: normalizedFrequency,
       purchaseDate: new Date(purchaseDate),
       reminderEnabled,
-      reminderDate: reminderEnabled && reminderDate ? new Date(reminderDate) : null,
+      reminderDate: reminderEnabled ? normalizedReminderDate : null,
+      reminderDayOfMonth: reminderEnabled && normalizedReminderDate
+        ? (/^([1-9]|[12]\d|3[01])$/.test(String(reminderDate).trim())
+          ? Number(String(reminderDate).trim())
+          : normalizedReminderDate.getDate())
+        : null,
       notes: notes?.trim() || null,
-      status: "ACTIVE"
+      status: "ACTIVE",
+      autopayEnabled: Boolean(autopayEnabled),
+      autopayEnabledAt: autopayEnabled ? new Date(autopayEnabledAt || purchaseDate) : null,
+      autopayDisabledAt: autopayEnabled ? null : (req.body.autopayDisabledAt ? new Date(req.body.autopayDisabledAt) : null),
+      autopayUpdatedBy: req.user._id,
+      autopayVersion: autopayEnabled ? 1 : 0,
+      recurringPeriodMonths: recurringPeriodMonths != null ? Number(recurringPeriodMonths) : null,
+      recurringEntryCount: recurringEntryCount != null ? Number(recurringEntryCount) : null,
+      recurringEndDate: recurringEndDate ? new Date(recurringEndDate) : null,
+      existingInvestmentId: existingInvestmentId || null
     };
+
+    if (isInvestmentFundingEnabled()) {
+      const membership = await FamilyMember.findOne({ familyId: req.user.familyId, userId: req.user._id });
+      if (!membership) {
+        return res.status(403).json({ success: false, code: 'NOT_FAMILY_MEMBER', message: 'Not a family member' });
+      }
+
+      const fundingPreview = req.body.fundingPreview || req.body.preview || null;
+      const historicalConfirmation = req.body.confirmHistoricalFunds === true;
+      const idempotencyKey = req.body.idempotencyKey || null;
+      payload.fundingConfig = {
+        snapshotProvider: buildPersistedPreviewSnapshotProvider({
+          familyId: String(req.user.familyId),
+          repository: new FundingLedgerRepository()
+        }),
+        familyMembership: { role: membership.role, userId: String(req.user._id) },
+        preview: fundingPreview,
+        historicalConfirmation,
+        idempotencyKey
+      };
+      if (idempotencyKey) payload.idempotencyKey = idempotencyKey;
+    }
 
     // FD / RD / Post Office specific handling
     const lowerCat = String(normalizedCategory).toLowerCase();
@@ -735,6 +897,9 @@ exports.createInvestment = async (req, res) => {
 
       const purity = String(goldInput.purity).toUpperCase();
       try {
+        const entryDate = reminderEnabled && normalizedReminderDate
+          ? normalizedReminderDate
+          : new Date(purchaseDate);
         const goldRate = await goldPriceService.getGoldRate(purity, "INR");
         const weight = goldPriceService.calculateWeight(amountInvested, goldRate.ratePerGram);
         const computedCurrentValue = Number(currentValue) > 0 ? Number(currentValue) : weight * goldRate.ratePerGram;
@@ -746,7 +911,7 @@ exports.createInvestment = async (req, res) => {
           weightGrams: weight,
           actualWeightGrams: null,
           currency: goldRate.currency || "INR",
-          rateTimestamp: new Date(goldRate.timestamp),
+          rateTimestamp: entryDate,
           rateSource: goldRate.source,
           isEstimatedWeight: true
         };
@@ -755,10 +920,34 @@ exports.createInvestment = async (req, res) => {
         return res.status(502).json({ message: "Unable to fetch gold rate", error: err.message });
       }
 
-      // If recurring, set nextPurchaseDate based on purchaseDate and frequency
+      // If recurring, schedule from the reminder date/day or purchase date.
       if (payload.frequency && payload.frequency !== "OneTime") {
-        payload.nextPurchaseDate = calculateNextPurchaseDate(payload.purchaseDate, payload.frequency);
+        const nextPurchaseDate = reminderEnabled && normalizedReminderDate
+          ? new Date(normalizedReminderDate)
+          : calculateNextPurchaseDate(payload.purchaseDate, payload.frequency);
+
+        if (reminderEnabled && normalizedReminderDate) {
+          const purchase = new Date(payload.purchaseDate);
+          const reminderDay = payload.reminderDayOfMonth || normalizedReminderDate.getDate();
+          const target = new Date(purchase.getFullYear(), purchase.getMonth() + (normalizedReminderDate <= purchase ? 1 : 0), 1);
+          const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+          target.setDate(Math.min(reminderDay, lastDay));
+          payload.nextPurchaseDate = target;
+        } else {
+          payload.nextPurchaseDate = nextPurchaseDate;
+        }
       }
+    }
+
+    if (payload.existingInvestmentId) {
+      const parent = await investmentService.getInvestmentById(payload.existingInvestmentId, req.user.familyId);
+      if (!parent) {
+        return res.status(404).json({ success: false, code: 'INVESTMENT_NOT_FOUND', message: 'Existing investment not found' });
+      }
+
+      payload.recurringParentId = parent._id;
+      payload.recurringCycleKey = `contribution:${String(parent._id)}:${new Date(purchaseDate).toISOString().slice(0, 10)}`;
+      delete payload.existingInvestmentId;
     }
 
     const investment = await investmentService.createInvestment(payload);
@@ -784,11 +973,43 @@ exports.createInvestment = async (req, res) => {
       }
     );
 
+    if (isInvestmentFundingEnabled()) {
+      const fundingState = investmentService.fundingOperationRepository && investmentService.fundingOperationRepository.get
+        ? investmentService.fundingOperationRepository.get(req.user.familyId, req.body.idempotencyKey || null)
+        : null;
+      return res.status(201).json({
+        success: true,
+        code: 'INVESTMENT_FUNDED',
+        message: 'Investment created and funding confirmed successfully',
+        data: { investment, fundingOperationState: fundingState ? fundingState.state : 'COMPLETED' }
+      });
+    }
+
     res.status(201).json({
       message: "Investment created successfully"
     });
   } catch (error) {
     console.error(error);
+    if (isInvestmentFundingEnabled()) {
+      if (error.code === 'FUNDING_IDEMPOTENCY_REJECTED') {
+        return res.status(409).json({ success: false, code: 'DUPLICATE_FUNDING_REQUEST', message: error.message });
+      }
+      if (error.fundingOperation) {
+        return res.status(500).json({ success: false, code: 'FUNDING_OPERATION_FAILED', message: error.message, operation: error.fundingOperation });
+      }
+      if (/stale|changed|fingerprint|version/i.test(error.message)) {
+        return res.status(409).json({ success: false, code: 'PREVIEW_STALE', message: error.message });
+      }
+      if (/expired/i.test(error.message)) {
+        return res.status(410).json({ success: false, code: 'PREVIEW_EXPIRED', message: error.message });
+      }
+      if (/Insufficient|exceeds total eligible/i.test(error.message)) {
+        return res.status(409).json({ success: false, code: 'INSUFFICIENT_FUNDS', message: error.message });
+      }
+      if (/Historical funding|Explicit confirmation|previous-period/i.test(error.message)) {
+        return res.status(409).json({ success: false, code: 'HISTORICAL_CONFIRMATION_REQUIRED', message: error.message });
+      }
+    }
     res.status(500).json({ message: error.message || "Failed to create investment" });
   }
 };
@@ -951,6 +1172,17 @@ exports.getInvestmentHistoryById = async (req, res) => {
         goldWeightGrams: enriched.goldWeightGrams,
         gainLoss: enriched.gainLoss,
         gainLossPercentage: enriched.gainLossPercentage,
+        recurringPeriodMonths: enriched.category === "Gold" ? enriched.recurringPeriodMonths : undefined,
+        recurringEntryCount: enriched.category === "Gold" ? enriched.recurringEntryCount : undefined,
+        recurringMonthsPaid: enriched.category === "Gold" ? enriched.recurringMonthsPaid : undefined,
+        paidMonths: enriched.category === "Gold" ? enriched.paidMonths : undefined,
+        remainingMonths: enriched.category === "Gold" ? enriched.remainingMonths : undefined,
+        recurringEndDate: enriched.category === "Gold" ? enriched.recurringEndDate : undefined,
+        endingDate: enriched.category === "Gold" ? enriched.endingDate : undefined,
+        remainderDate: enriched.category === "Gold" ? (enriched.recurringEndDate || enriched.endingDate || null) : undefined,
+        remainingEndDate: enriched.category === "Gold" ? (enriched.recurringEndDate || enriched.endingDate || null) : undefined,
+        recurringNextEntryDate: enriched.category === "Gold" ? (enriched.nextRemainderDate || enriched.nextReminderDate || null) : undefined,
+        nextRemainderDate: enriched.category === "Gold" ? (enriched.nextRemainderDate || null) : undefined,
         createdBy: enriched.userId ? { id: enriched.userId._id || enriched.userId.id || enriched.userId, name: enriched.userId.name || null } : null,
       };
     }));
@@ -993,6 +1225,9 @@ exports.addContribution = async (req, res) => {
       purchaseDate: purchaseDate ? new Date(purchaseDate) : (date ? new Date(date) : new Date()),
       notes: notes != null ? String(notes) : undefined
     };
+
+    if (req.body.fundingConfig) payload.fundingConfig = req.body.fundingConfig;
+    if (req.body.idempotencyKey) payload.idempotencyKey = req.body.idempotencyKey;
 
     if (currentValue != null) {
       payload.currentValue = Number(currentValue);
@@ -1208,7 +1443,8 @@ exports.updateInvestment = async (req, res) => {
       });
     }
 
-    if (reminderDate && isNaN(new Date(reminderDate).getTime())) {
+    const normalizedReminderDate = normalizeReminderDate(reminderDate, purchaseDate);
+    if (reminderDate && !normalizedReminderDate) {
       return res.status(400).json({
         message: "Invalid reminderDate format"
       });
@@ -1227,10 +1463,14 @@ exports.updateInvestment = async (req, res) => {
       updates.reminderEnabled = reminderEnabled;
       if (!reminderEnabled) {
         updates.reminderDate = null;
+        updates.reminderDayOfMonth = null;
       }
     }
     if (reminderDate) {
-      updates.reminderDate = new Date(reminderDate);
+      updates.reminderDate = normalizedReminderDate;
+      updates.reminderDayOfMonth = /^([1-9]|[12]\d|3[01])$/.test(String(reminderDate).trim())
+        ? Number(String(reminderDate).trim())
+        : normalizedReminderDate.getDate();
     }
     if (notes != null) updates.notes = notes.trim();
     if (status) updates.status = status;
@@ -1501,7 +1741,11 @@ exports.duplicateInvestment = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const investment = await investmentService.duplicateInvestment(id, req.user.familyId, req.user._id);
+    const duplicatePayload = {
+      fundingConfig: req.body && req.body.fundingConfig ? req.body.fundingConfig : null,
+      idempotencyKey: req.body && req.body.idempotencyKey ? req.body.idempotencyKey : null
+    };
+    const investment = await investmentService.duplicateInvestment(id, req.user.familyId, req.user._id, duplicatePayload);
 
     const actor = { id: req.user._id, name: req.user.name };
 

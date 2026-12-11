@@ -262,12 +262,56 @@ const investmentSchema = new mongoose.Schema(
       type: Date,
       default: null
     },
+    recurringPeriodMonths: {
+      type: Number,
+      default: null,
+      min: 1
+    },
+    recurringEntryCount: {
+      type: Number,
+      default: null,
+      min: 1
+    },
+    recurringEndDate: {
+      type: Date,
+      default: null
+    },
     reminderEnabled: {
       type: Boolean,
       default: false
     },
     reminderDate: {
       type: Date
+    },
+    reminderDayOfMonth: {
+      type: Number,
+      min: 1,
+      max: 31,
+      default: null
+    },
+    autopayEnabled: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    autopayEnabledAt: {
+      type: Date,
+      default: null
+    },
+    autopayDisabledAt: {
+      type: Date,
+      default: null
+    },
+    autopayUpdatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true
+    },
+    autopayVersion: {
+      type: Number,
+      default: 0,
+      min: 0
     },
     notes: {
       type: String,

@@ -2,6 +2,7 @@ const Investment = require('../models/Investment');
 const Loan = require('../models/Loan');
 const Family = require('../models/Family');
 const FamilyMember = require('../models/FamilyMember');
+const User = require('../models/User');
 const WealthSnapshot = require('../models/WealthSnapshot');
 const investmentService = require('./investment.service');
 const investmentCalculationsService = require('./investmentCalculations.service');
@@ -9,6 +10,8 @@ const fdCalcService = require('./fdCalculation.service');
 const postOfficeCalc = require('./postOfficeCalculation.service');
 const tBillCalc = investmentCalculationsService.calculateTBill ? investmentCalculationsService : null;
 const goldPriceService = require('./goldPrice.service');
+const Income = require('../models/Income');
+const Expense = require('../models/Expense');
 
 const DEFAULT_STALE_HOURS = Number(process.env.VALUATION_STALE_AFTER_HOURS || 48);
 
@@ -92,9 +95,23 @@ class WealthService {
   async calculateFamilyWealth(familyId, asOfDate = new Date()) {
     if (!familyId) throw new Error('familyId required');
 
-    const [investments, loans] = await Promise.all([
-      Investment.find({ familyId: familyId, isDeleted: false }).lean(),
-      Loan.find({ familyId: familyId }).lean()
+    const shadowTraceId = `shadow-${Date.now()}-${process.pid}`;
+    const sourceVersion = financialCalculationService && financialCalculationService.CANONICAL_SHADOW_SOURCE_VERSION ? financialCalculationService.CANONICAL_SHADOW_SOURCE_VERSION : 'MISSING';
+    console.log('[SHADOW_TRACE_START]', JSON.stringify({
+      traceId: shadowTraceId,
+      pid: process.pid,
+      cwd: process.cwd(),
+      sourceVersion
+    }, null, 2));
+
+    const monthStart = new Date(asOfDate.getFullYear(), asOfDate.getMonth(), 1, 0, 0, 0, 0);
+    const monthEnd = new Date(asOfDate.getFullYear(), asOfDate.getMonth() + 1, 0, 23, 59, 59, 999);
+
+    const [investments, loans, monthIncomes, monthExpenses] = await Promise.all([
+      Investment.find({ familyId: familyId, isDeleted: false, status: 'ACTIVE' }).lean(),
+      Loan.find({ familyId: familyId }).lean(),
+      Income.find({ familyId, date: { $gte: monthStart, $lte: monthEnd } }).lean(),
+      Expense.find({ familyId, date: { $gte: monthStart, $lte: monthEnd } }).lean()
     ]);
 
     // holdings by category aggregator
@@ -103,6 +120,19 @@ class WealthService {
     let totalInvestments = 0; // sum of currentValue of investment instruments
     let liquidBalance = 0;
     let otherAssets = 0;
+
+    const monthIncome = monthIncomes.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+    const monthExpense = monthExpenses.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+    const currentMonth = `${asOfDate.getFullYear()}-${String(asOfDate.getMonth() + 1).padStart(2, '0')}`;
+    const monthInvestmentOutflow = investments.reduce((sum, item) => {
+      const purchaseDate = item.purchaseDate || item.investmentDate;
+      if (!purchaseDate) return sum;
+      const date = new Date(purchaseDate);
+      const monthKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+      return monthKey === currentMonth ? sum + Number(item.amountInvested || 0) : sum;
+    }, 0);
+
+    const availableCash = safeMoneyValue(monthIncome - monthExpense - monthInvestmentOutflow);
 
     // member contributions map
     const memberAssets = new Map();
@@ -323,6 +353,8 @@ class WealthService {
       }
     }
 
+    liquidBalance = safeMoneyValue(liquidBalance + availableCash);
+
     const totalAssets = safeMoneyValue(liquidBalance + totalInvestments + otherAssets);
     const netWorth = safeMoneyValue(totalAssets - totalLiabilities);
 
@@ -331,6 +363,7 @@ class WealthService {
     // initialize groups
     const groups = ['REAL_ESTATE','MARKET_LINKED','LIQUID_CASH','GOVT_SCHEMES','PRECIOUS_METALS','DEPOSITS','OTHER'];
     groups.forEach(g => composition[g] = 0);
+    composition.LIQUID_CASH = safeMoneyValue(availableCash);
 
     // sum holdings into composition based on mapping
     for (const [cat, item] of holdingsByCategoryMap.entries()) {
@@ -355,21 +388,44 @@ class WealthService {
       gainLossPercentage: Number(h.gainLossPercentage)
     }));
 
+    if (availableCash !== 0) {
+      holdingsByCategory.unshift({
+        category: 'LIQUID_CASH',
+        label: 'Available Cash',
+        group: 'LIQUID_CASH',
+        invested: availableCash,
+        currentValue: availableCash,
+        gainLoss: 0,
+        gainAmount: 0,
+        gainLossPercentage: 0,
+        lastValuationAt: asOfDate,
+        valuationStatus: 'CURRENT'
+      });
+    }
+
     // member contribution
-    const familyMembers = await FamilyMember.find({ familyId }).populate('userId','name').lean();
+    const familyMembers = await FamilyMember.find({ familyId }).lean();
+    const memberIds = familyMembers.map((m) => m.userId).filter(Boolean);
+    const users = memberIds.length > 0
+      ? await User.find({ _id: { $in: memberIds } }).select('_id name').lean()
+      : [];
+    const userNames = new Map(users.map((user) => [String(user._id), user.name || null]));
     const memberContribution = [];
     let ownershipAvailable = true;
     if (!familyMembers || familyMembers.length === 0) ownershipAvailable = false;
 
     if (ownershipAvailable) {
+      const liquidPerMember = familyMembers.length > 0
+        ? safeMoneyValue(availableCash / familyMembers.length)
+        : 0;
       for (const m of familyMembers) {
-        const uid = String(m.userId._id || m.userId);
-        const assetsVal = safeMoneyValue(memberAssets.get(uid) || 0);
+        const uid = String(m.userId && (m.userId._id || m.userId.id || m.userId));
+        const assetsVal = safeMoneyValue((memberAssets.get(uid) || 0) + liquidPerMember);
         const liabilitiesVal = safeMoneyValue(memberLiabilities.get(uid) || 0);
         const net = safeMoneyValue(assetsVal - liabilitiesVal);
         memberContribution.push({
           memberId: uid,
-          name: (m.userId && m.userId.name) || null,
+          name: userNames.get(uid) || (m.userId && m.userId.name) || m.name || null,
           assets: assetsVal,
           liabilities: liabilitiesVal,
           netWorthContribution: net
@@ -417,10 +473,21 @@ class WealthService {
       else changePercentage = Number(((changeAmount / prevSnapshot.netWorth) * 100).toFixed(1));
     }
 
+    const trendData = (last12 || []).map(s => ({ month: s.snapshotDate, label: s.snapshotDate.split('-')[1] || s.snapshotDate, netWorth: safeMoneyValue(s.netWorth), liquid: safeMoneyValue(s.liquidBalance), investments: safeMoneyValue(s.totalInvestments) })).reverse();
+    if (trendData.length === 0) {
+      trendData.push({
+        month: currentMonthKey,
+        label: currentMonthKey,
+        netWorth: calc.netWorth,
+        liquid: calc.liquidBalance,
+        investments: calc.totalInvestments
+      });
+    }
+
     const netWorthGrowth = {
-      historyAvailable: Array.isArray(last12) && last12.length > 0,
+      historyAvailable: trendData.length > 0,
       period: '12M',
-      data: (last12 || []).map(s => ({ month: s.snapshotDate, label: s.snapshotDate.split('-')[1] || s.snapshotDate, netWorth: safeMoneyValue(s.netWorth) })).reverse()
+      data: trendData
     };
 
     return {

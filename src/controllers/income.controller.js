@@ -5,6 +5,63 @@ const FamilyMember = require("../models/FamilyMember");
 const socketService = require("../services/socketService");
 const { makeActivityMessage } = require("../socket/socketEvents");
 const { filterAllowedFields, getFamilyIdAndVerifyOwnership } = require("../utils/validation");
+const { FundingLedgerRepository, ENTRY_TYPES } = require("../services/fundingLedger.service");
+
+async function invalidateIncomeFundingCredit(income, familyId, actorUserId) {
+  if (!income || !familyId || !income._id) return;
+
+  const repository = new FundingLedgerRepository();
+  const idempotencyKey = `income-invalidate:${String(income._id)}`;
+  await repository.createEntry({
+    entryId: `income-invalidation-${String(income._id)}`,
+    familyId: String(familyId),
+    entryType: ENTRY_TYPES.SOURCE_INVALIDATION,
+    amountPaise: 0,
+    sourceId: `income-${String(income._id)}`,
+    invalidatesEntryId: `income-credit-${String(income._id)}`,
+    relatedEntryIds: [`income-credit-${String(income._id)}`],
+    approvalTimestamp: new Date(),
+    approvedBy: actorUserId || null,
+    invalidatedBy: actorUserId || null,
+    invalidatedReason: 'Income record changed or deleted',
+    recordedAt: new Date(),
+    idempotencyKey
+  });
+}
+
+async function syncIncomeFundingCredit(income, familyId, actorUserId) {
+  if (!income || !familyId || !income._id) return;
+
+  const amountPaise = Math.round(Number(income.amount || 0) * 100);
+  if (!Number.isInteger(amountPaise) || amountPaise <= 0) return;
+
+  const incomeDate = new Date(income.date);
+  if (Number.isNaN(incomeDate.getTime())) return;
+
+  const sourcePeriod = `${incomeDate.getFullYear()}-${String(incomeDate.getMonth() + 1).padStart(2, "0")}`;
+  const sourceId = `income-${String(income._id)}`;
+  const repository = new FundingLedgerRepository();
+  const idempotencyKey = `income-source:${String(income._id)}`;
+
+  await repository.createEntry({
+    entryId: `income-credit-${String(income._id)}`,
+    familyId: String(familyId),
+    entryType: ENTRY_TYPES.SOURCE_CREDIT,
+    amountPaise,
+    sourceId,
+    sourceLineageId: sourceId,
+    sourcePeriod,
+    verifiedSourceStartDate: incomeDate,
+    evidenceReference: `Income:${String(income._id)}`,
+    approvalTimestamp: new Date(),
+    approvedBy: actorUserId || income.createdBy || null,
+    effectiveDate: incomeDate,
+    recordedAt: new Date(),
+    idempotencyKey,
+    investmentId: null,
+    investmentReference: null
+  });
+}
 
 exports.getIncomes = async (req, res) => {
   try {
@@ -103,6 +160,8 @@ exports.createIncome = async (req, res) => {
     const createdIncome = await Income.create(payload);
     const income = await Income.findById(createdIncome._id).populate("createdBy", "name").lean();
 
+    await syncIncomeFundingCredit(income, payload.familyId, req.user ? (req.user.id || req.user._id) : null);
+
     if (payload.familyId) {
       const actor = { id: req.user ? req.user.id : null, name: req.user ? req.user.name : null };
       socketService.emitToFamily(payload.familyId, "income-created", { data: income, actor });
@@ -152,6 +211,9 @@ exports.updateIncome = async (req, res) => {
       return res.status(404).json({ message: "Income not found" });
     }
 
+    await invalidateIncomeFundingCredit(updatedIncome, familyId, req.user ? (req.user.id || req.user._id) : null);
+    await syncIncomeFundingCredit(updatedIncome, familyId, req.user ? (req.user.id || req.user._id) : null);
+
     // emit
     if (familyId) {
       const actor = { id: req.user ? req.user.id : null, name: req.user ? req.user.name : null };
@@ -183,34 +245,9 @@ exports.deleteIncome = async (req, res) => {
       return res.status(404).json({ message: "Income not found" });
     }
 
-    // Get the month and year from the deleted income
-    const incomeDate = new Date(deletedIncome.date);
-    const month = incomeDate.getMonth() + 1;
-    const year = incomeDate.getFullYear();
+    await invalidateIncomeFundingCredit(deletedIncome, req.user.familyId, req.user.id || req.user._id);
 
-    // Check if there are any remaining incomes for that month in the same family
-    const remainingIncomes = await Income.countDocuments({
-      familyId: req.user.familyId,
-      $expr: {
-        $and: [
-          { $eq: [{ $year: "$date" }, year] },
-          { $eq: [{ $month: "$date" }, month] }
-        ]
-      }
-    });
-
-    // If no incomes remain for that month, delete all expenses for that month in the same family
-    if (remainingIncomes === 0) {
-      await Expense.deleteMany({
-        familyId: req.user.familyId,
-        $expr: {
-          $and: [
-            { $eq: [{ $year: "$date" }, year] },
-            { $eq: [{ $month: "$date" }, month] }
-          ]
-        }
-      });
-    }
+    // Deleting income must not delete unrelated expense records.
 
     const familyId = deletedIncome.familyId;
     if (familyId) {

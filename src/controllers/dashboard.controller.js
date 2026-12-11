@@ -1,6 +1,8 @@
 const Income = require("../models/Income");
 const Expense = require("../models/Expense");
 const Loan = require("../models/Loan");
+const Investment = require("../models/Investment");
+const FundingLedgerEntry = require("../models/FundingLedgerEntry");
 const { EXPENSE_CATEGORIES, getCategoryInfo } = require("../utils/expenseCategories");
 
 const MONTH_LABELS = [
@@ -90,6 +92,133 @@ exports.getDashboardSummary = async (req, res) => {
       monthlySubcategoryMap.set(key, subcategoryList);
     });
 
+    const ledgerEntries = await FundingLedgerEntry.find({
+      familyId,
+      entryType: {
+        $in: [
+          FundingLedgerEntry.ENTRY_TYPES.SOURCE_CREDIT,
+          FundingLedgerEntry.ENTRY_TYPES.SOURCE_INVALIDATION,
+          FundingLedgerEntry.ENTRY_TYPES.FUNDING_CONSUMPTION
+        ]
+      }
+    }).sort({ recordedAt: 1, entryId: 1 }).lean();
+
+    const invalidatedEntryIds = new Set();
+    for (const entry of ledgerEntries) {
+      if (entry.entryType === FundingLedgerEntry.ENTRY_TYPES.SOURCE_INVALIDATION) {
+        if (entry.invalidatesEntryId) invalidatedEntryIds.add(String(entry.invalidatesEntryId));
+        for (const relatedId of entry.relatedEntryIds || []) invalidatedEntryIds.add(String(relatedId));
+      }
+    }
+
+    const validSourceIds = new Set(
+      ledgerEntries
+        .filter((entry) => entry.entryType === FundingLedgerEntry.ENTRY_TYPES.SOURCE_CREDIT)
+        .filter((entry) => !invalidatedEntryIds.has(String(entry.entryId)))
+        .map((entry) => String(entry.sourceId))
+    );
+
+    const activeInvestments = await Investment.find({
+      familyId,
+      isDeleted: false,
+      status: "ACTIVE"
+    }).select("_id").lean();
+    const activeInvestmentIds = new Set(activeInvestments.map((investment) => String(investment._id)));
+
+    const fundingConsumptionData = await FundingLedgerEntry.aggregate([
+      {
+        $match: {
+          familyId,
+          entryType: FundingLedgerEntry.ENTRY_TYPES.FUNDING_CONSUMPTION,
+          sourcePeriod: { $type: "string" },
+          sourceId: { $in: Array.from(validSourceIds) },
+          investmentId: { $in: Array.from(activeInvestmentIds) }
+        }
+      },
+      {
+        $group: {
+          _id: "$sourcePeriod",
+          totalInvestedPaise: { $sum: "$amountPaise" }
+        }
+      }
+    ]);
+
+    const legacyInvestmentData = await Investment.aggregate([
+      {
+        $match: {
+          familyId,
+          isDeleted: false,
+          status: "ACTIVE"
+        }
+      },
+      {
+        $project: {
+          investmentDate: { $ifNull: ["$purchaseDate", "$investmentDate"] },
+          amountInvested: 1
+        }
+      },
+      {
+        $match: { investmentDate: { $ne: null } }
+      },
+      {
+        $group: {
+          _id: {
+            year: { $year: "$investmentDate" },
+            month: { $month: "$investmentDate" }
+          },
+          totalInvested: { $sum: "$amountInvested" }
+        }
+      }
+    ]);
+
+    if (fundingConsumptionData.length === 0) {
+      legacyInvestmentData.forEach((item) => {
+        const key = toMonthKey(item._id.year, item._id.month);
+        monthlyInvestmentsMap.set(key, item.totalInvested || 0);
+      });
+    }
+
+    const investmentPortfolioData = await Investment.aggregate([
+      {
+        $match: {
+          familyId,
+          isDeleted: false,
+          status: "ACTIVE"
+        }
+      },
+      {
+        $project: {
+          investmentDate: { $ifNull: ["$purchaseDate", "$investmentDate"] },
+          currentValue: 1
+        }
+      },
+      {
+        $match: { investmentDate: { $ne: null } }
+      },
+      {
+        $group: {
+          _id: {
+            year: { $year: "$investmentDate" },
+            month: { $month: "$investmentDate" }
+          },
+          totalCurrentValue: { $sum: "$currentValue" }
+        }
+      }
+    ]);
+
+    const monthlyInvestmentsMap = new Map();
+
+    legacyInvestmentData.forEach((item) => {
+      const key = toMonthKey(item._id.year, item._id.month);
+      monthlyInvestmentsMap.set(key, item.totalInvested || 0);
+    });
+
+    const monthlyCurrentValueMap = new Map();
+    investmentPortfolioData.forEach((item) => {
+      const key = toMonthKey(item._id.year, item._id.month);
+      monthlyCurrentValueMap.set(key, item.totalCurrentValue || 0);
+    });
+
     const loanTotals = await Loan.aggregate([
       {
         $project: {
@@ -143,7 +272,12 @@ exports.getDashboardSummary = async (req, res) => {
 
     const monthKeys = monthRange
       ? new Set([monthRange.monthKey])
-      : new Set([...monthlyIncomeMap.keys(), ...monthlyExpensesMap.keys()]);
+      : new Set([
+          ...monthlyIncomeMap.keys(),
+          ...monthlyExpensesMap.keys(),
+          ...monthlyInvestmentsMap.keys(),
+          ...monthlyCurrentValueMap.keys()
+        ]);
 
     const monthlySummary = Array.from(monthKeys)
       .sort()
@@ -151,13 +285,21 @@ exports.getDashboardSummary = async (req, res) => {
         const [year, monthString] = key.split("-");
         const income = monthlyIncomeMap.get(key) || 0;
         const expense = monthlyExpensesMap.get(key) || 0;
-        const balance = income - expense + loanAdjustment;
+        const investment = monthlyInvestmentsMap.get(key) || 0;
+        const investmentCurrentValue = monthlyCurrentValueMap.get(key) || 0;
+        const availableBalance = income - expense - investment + loanAdjustment;
+        const balance = availableBalance;
+        const netWorth = availableBalance + investmentCurrentValue;
 
         const prevKey = getPreviousMonthKey(Number(year), Number(monthString));
         const previousIncome = monthlyIncomeMap.get(prevKey) || 0;
         const previousExpense = monthlyExpensesMap.get(prevKey) || 0;
-        const previousSavings = previousIncome - previousExpense;
-        const previousBalance = previousSavings + loanAdjustment;
+        const previousInvestment = monthlyInvestmentsMap.get(prevKey) || 0;
+        const previousCurrentValue = monthlyCurrentValueMap.get(prevKey) || 0;
+        const previousAvailableBalance = previousIncome - previousExpense - previousInvestment + loanAdjustment;
+        const previousSavings = previousAvailableBalance;
+        const previousBalance = previousAvailableBalance;
+        const previousNetWorth = previousAvailableBalance + previousCurrentValue;
 
         const categories = (monthlySubcategoryMap.get(key) || [])
           .filter((item) => item.amount > 0)
@@ -176,13 +318,20 @@ exports.getDashboardSummary = async (req, res) => {
 
         const incomeDiff = income - previousIncome;
         const expenseDiff = expense - previousExpense;
+        const investmentDiff = investment - previousInvestment;
         const savingsDiff = balance - previousSavings;
         const balanceDiff = balance - previousBalance;
+        const availableBalanceDiff = availableBalance - previousAvailableBalance;
+        const netWorthDiff = netWorth - previousNetWorth;
 
         return {
           month: key,
           income,
           expense,
+          investment,
+          investmentCurrentValue,
+          availableBalance,
+          netWorth,
           savings: balance,
           balance,
           loanAdjustment,
@@ -190,18 +339,28 @@ exports.getDashboardSummary = async (req, res) => {
           previousMonth: {
             income: previousIncome,
             expense: previousExpense,
+            investment: previousInvestment,
+            investmentCurrentValue: previousCurrentValue,
+            availableBalance: previousAvailableBalance,
+            netWorth: previousNetWorth,
             savings: previousSavings,
             balance: previousBalance
           },
           diffs: {
             incomeDiff,
             expenseDiff,
+            investmentDiff,
             savingsDiff,
-            balanceDiff
+            balanceDiff,
+            availableBalanceDiff,
+            netWorthDiff
           },
           changes: {
               income: getPercentChange(previousIncome, income),
               expense: getPercentChange(previousExpense, expense),
+              investment: getPercentChange(previousInvestment, investment),
+              availableBalance: getPercentChange(previousAvailableBalance, availableBalance),
+              netWorth: getPercentChange(previousNetWorth, netWorth),
               savings: getPercentChange(previousSavings, balance),
               balance: getPercentChange(previousBalance, balance)
             }
@@ -303,14 +462,134 @@ exports.getMonthlyExpenses = async (req, res) => {
       if (item.month >= 1 && item.month <= 12) incomeTotals[item.month - 1] = item.total;
     });
 
+    const monthlyLedgerEntries = await FundingLedgerEntry.find({
+      familyId: req.user.familyId,
+      entryType: {
+        $in: [
+          FundingLedgerEntry.ENTRY_TYPES.SOURCE_CREDIT,
+          FundingLedgerEntry.ENTRY_TYPES.SOURCE_INVALIDATION,
+          FundingLedgerEntry.ENTRY_TYPES.FUNDING_CONSUMPTION
+        ]
+      }
+    }).sort({ recordedAt: 1, entryId: 1 }).lean();
+
+    const monthlyInvalidatedEntryIds = new Set();
+    for (const entry of monthlyLedgerEntries) {
+      if (entry.entryType === FundingLedgerEntry.ENTRY_TYPES.SOURCE_INVALIDATION) {
+        if (entry.invalidatesEntryId) monthlyInvalidatedEntryIds.add(String(entry.invalidatesEntryId));
+        for (const relatedId of entry.relatedEntryIds || []) monthlyInvalidatedEntryIds.add(String(relatedId));
+      }
+    }
+
+    const monthlyValidSourceIds = new Set(
+      monthlyLedgerEntries
+        .filter((entry) => entry.entryType === FundingLedgerEntry.ENTRY_TYPES.SOURCE_CREDIT)
+        .filter((entry) => !monthlyInvalidatedEntryIds.has(String(entry.entryId)))
+        .map((entry) => String(entry.sourceId))
+    );
+
+    const activeInvestments = await Investment.find({
+      familyId: req.user.familyId,
+      isDeleted: false,
+      status: "ACTIVE"
+    }).select("_id").lean();
+    const activeInvestmentIds = new Set(activeInvestments.map((investment) => String(investment._id)));
+
+    const investmentAgg = await FundingLedgerEntry.aggregate([
+      {
+        $match: {
+          familyId: req.user.familyId,
+          entryType: FundingLedgerEntry.ENTRY_TYPES.FUNDING_CONSUMPTION,
+          sourcePeriod: { $regex: `^${year}-` },
+          sourceId: { $in: Array.from(monthlyValidSourceIds) },
+          investmentId: { $in: Array.from(activeInvestmentIds) }
+        }
+      },
+      {
+        $group: {
+          _id: "$sourcePeriod",
+          investmentPaise: { $sum: "$amountPaise" }
+        }
+      }
+    ]);
+
+    const investmentCurrentAgg = await Investment.aggregate([
+      {
+        $match: {
+          familyId: req.user.familyId,
+          isDeleted: false,
+          status: "ACTIVE",
+          $expr: {
+            $and: [
+              { $gte: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, startOfYear] },
+              { $lte: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, endOfYear] }
+            ]
+          }
+        }
+      },
+      {
+        $group: {
+          _id: { month: { $month: { $ifNull: ["$purchaseDate", "$investmentDate"] } } },
+          currentValue: { $sum: "$currentValue" }
+        }
+      }
+    ]);
+
+    const investmentTotals = new Array(12).fill(0);
+
+    const activeInvestmentCashAgg = await Investment.aggregate([
+      {
+        $match: {
+          familyId: req.user.familyId,
+          isDeleted: false,
+          status: "ACTIVE",
+          $expr: {
+            $and: [
+              { $gte: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, startOfYear] },
+              { $lte: [{ $ifNull: ["$purchaseDate", "$investmentDate"] }, endOfYear] }
+            ]
+          }
+        }
+      },
+      {
+        $group: {
+          _id: { month: { $month: { $ifNull: ["$purchaseDate", "$investmentDate"] } } },
+          investment: { $sum: "$amountInvested" }
+        }
+      }
+    ]);
+
+    activeInvestmentCashAgg.forEach((item) => {
+      if (item._id.month >= 1 && item._id.month <= 12) {
+        investmentTotals[item._id.month - 1] = item.investment || 0;
+      }
+    });
+
+    // Consumption entries are retained for audit, but active dashboard cash flow
+    // is derived from active investment records so deleted investments are excluded.
+
+    const investmentCurrentValueTotals = new Array(12).fill(0);
+    investmentCurrentAgg.forEach((item) => {
+      if (item._id.month >= 1 && item._id.month <= 12) {
+        investmentCurrentValueTotals[item._id.month - 1] = item.currentValue || 0;
+      }
+    });
+
     const monthlyExpenses = MONTH_LABELS.map((month, idx) => {
       const expense = expenseTotals[idx] || 0;
       const income = incomeTotals[idx] || 0;
+      const investment = investmentTotals[idx] || 0;
+      const investmentCurrentValue = investmentCurrentValueTotals[idx] || 0;
+      const availableBalance = income - expense - investment;
       return {
         month,
         expenses: expense,
         income,
-        savings: income - expense
+        investment,
+        investmentCurrentValue,
+        availableBalance,
+        netWorth: availableBalance + investmentCurrentValue,
+        savings: availableBalance
       };
     });
 

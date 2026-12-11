@@ -123,8 +123,13 @@ function normalizeHolding(holding) {
 function mapWealthSummaryToFamilyWealth(family, raw) {
   const summary = raw && raw.summary ? raw.summary : {};
   const holdings = Array.isArray(raw && raw.holdingsByCategory) ? raw.holdingsByCategory : [];
-  const investedAmount = safeNumber(sumValues(holdings, 'invested'));
-  const investmentCurrentValue = safeNumber(sumValues(holdings, 'currentValue'));
+  const investmentHoldings = holdings.filter((holding) => {
+    const group = String(holding.group || '').toUpperCase();
+    const category = String(holding.category || '').toUpperCase();
+    return group !== 'LIQUID_CASH' && category !== 'LIQUID_CASH';
+  });
+  const investedAmount = safeNumber(sumValues(investmentHoldings, 'invested'));
+  const investmentCurrentValue = safeNumber(sumValues(investmentHoldings, 'currentValue'));
   const unrealisedGain = safeNumber(investmentCurrentValue - investedAmount);
   const liquidBalance = safeNumber(summary.liquidBalance);
   const otherAssets = safeNumber(summary.otherAssets);

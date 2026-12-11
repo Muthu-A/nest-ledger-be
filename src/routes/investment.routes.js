@@ -20,7 +20,8 @@ const {
   deactivateCategory,
   activateCategory,
   duplicateInvestment,
-  getPostOfficeRates
+  getPostOfficeRates,
+  previewInvestmentFunding
 } = require("../controllers/investment.controller");
 const auth = require("../middlewares/auth.middleware");
 
@@ -38,6 +39,14 @@ router.get("/history", auth, getInvestmentHistory);
 router.get("/history/:id", auth, getInvestmentHistoryById);
 router.get("/post-office/rates", auth, getPostOfficeRates);
 router.post("/", auth, createInvestment);
+router.post("/funding/preview", auth, previewInvestmentFunding);
+
+// RD payment capture routes
+router.post("/:investmentId/rd/payments/preview", auth, rdPaymentController.previewPayment);
+router.post("/:investmentId/rd/payments", auth, rdPaymentController.confirmPayment);
+router.get("/:investmentId/rd/payments", auth, rdPaymentController.listPayments);
+router.get("/:investmentId/rd/summary", auth, rdPaymentController.getSummary);
+
 router.get("/:id", auth, getInvestmentById);
 // Calculation endpoint for FD/RD
 router.get("/:id/calculation", auth, getInvestmentCalculation);

@@ -7,6 +7,16 @@ const Investment = require("../models/Investment");
 const goldPriceService = require("../services/goldPrice.service");
 const { calculateNextPurchaseDate, getRecurringCycleKey } = require("../utils/recurringDate.util");
 
+function calculateNextClampedMonth(date, dayOfMonth) {
+  const base = new Date(date);
+  if (Number.isNaN(base.getTime())) return null;
+  const target = new Date(base.getFullYear(), base.getMonth() + 1, 1);
+  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  target.setDate(Math.min(Number(dayOfMonth) || base.getDate(), lastDay));
+  target.setHours(0, 0, 0, 0);
+  return target;
+}
+
 /**
  * Send investment reminders for investments due today
  */
@@ -88,6 +98,21 @@ const processGoldRecurringInvestments = async () => {
         const goldRate = await goldPriceService.getGoldRate(purity, "INR");
         const weight = goldPriceService.calculateWeight(inv.amountInvested, goldRate.ratePerGram);
 
+        if (inv.recurringEndDate && inv.nextPurchaseDate && new Date(inv.nextPurchaseDate) > new Date(inv.recurringEndDate)) {
+          await Investment.updateOne({ _id: inv._id }, { status: "CLOSED", nextPurchaseDate: null });
+          continue;
+        }
+
+        if (inv.recurringEntryCount != null) {
+          const completedCount = await Investment.countDocuments({ recurringParentId: inv._id, isDeleted: false });
+          if (completedCount >= inv.recurringEntryCount) {
+            await Investment.updateOne({ _id: inv._id }, { status: "CLOSED", nextPurchaseDate: null });
+            continue;
+          }
+        }
+
+        const scheduledDate = inv.nextPurchaseDate ? new Date(inv.nextPurchaseDate) : new Date(inv.purchaseDate);
+
         // Create historical transaction payload
         const payload = {
           familyId: inv.familyId,
@@ -98,7 +123,7 @@ const processGoldRecurringInvestments = async () => {
           currentValue: inv.amountInvested || 0,
           platform: inv.platform || null,
           frequency: "OneTime",
-          purchaseDate: new Date(),
+          purchaseDate: scheduledDate,
           reminderEnabled: false,
           reminderDate: null,
           notes: `Recurring gold investment for cycle ${cycleKey}`,
@@ -108,7 +133,7 @@ const processGoldRecurringInvestments = async () => {
             ratePerGram: goldRate.ratePerGram,
             weightGrams: weight,
             currency: "INR",
-            rateTimestamp: new Date(goldRate.timestamp),
+            rateTimestamp: scheduledDate,
             rateSource: goldRate.source,
             isEstimatedWeight: true
           },
@@ -117,9 +142,12 @@ const processGoldRecurringInvestments = async () => {
         };
 
         try {
-          // Attempt to insert. Unique index on (recurringParentId, recurringCycleKey) prevents duplicates.
-          const created = new Investment(payload);
-          await created.save();
+          // Use the shared investment workflow, which preserves the disabled legacy path
+          // and applies funding policy when locally enabled. The recurring cycle key remains
+          // the idempotency key for this application-level attempt.
+          payload.operationType = 'recurring-gold';
+          payload.idempotencyKey = `recurring-gold:${String(inv._id)}:${cycleKey}`;
+          const created = await investmentService.createInvestment(payload);
 
           // Notify family via sockets
           socketService.emitToFamily(inv.familyId.toString(), "investment:created", { investment: created });
@@ -134,7 +162,12 @@ const processGoldRecurringInvestments = async () => {
         }
 
         // Update parent investment nextPurchaseDate and lastProcessedAt
-        const nextDate = calculateNextPurchaseDate(inv.nextPurchaseDate || inv.purchaseDate, inv.frequency) || null;
+        const nextDate = inv.frequency === "Monthly"
+          ? calculateNextClampedMonth(
+              inv.nextPurchaseDate || inv.purchaseDate,
+              inv.reminderDayOfMonth || (inv.reminderDate ? new Date(inv.reminderDate).getDate() : new Date(inv.purchaseDate).getDate())
+            )
+          : (calculateNextPurchaseDate(inv.nextPurchaseDate || inv.purchaseDate, inv.frequency) || null);
         await Investment.updateOne({ _id: inv._id }, { nextPurchaseDate: nextDate, lastProcessedAt: new Date() });
       } catch (err) {
         console.error(`Error processing recurring gold investment ${inv._id}:`, err.message || err);
